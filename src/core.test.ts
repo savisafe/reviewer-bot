@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { annotateDiff, diffLineCount, indexDiff } from './diff.ts';
+import { parseMrUrl, parseMrUrls } from './gitlab.ts';
+import { mergeReviews, normalize, renderSummary, verdictOf } from './verdict.ts';
+import { parseDecision, threadLine } from './publish.ts';
+import { parsePriorReview } from './gitlab.ts';
+import { groupBatch, relationOf } from './batch.ts';
+
+test('groupBatch: MR одного автора — комплект, стек идёт снизу вверх', () => {
+  const mr = (iid: number, author: string, source: string, target: string) =>
+    ({ iid, url: '', info: { author, sourceBranch: source, targetBranch: target } as any });
+  const groups = groupBatch([
+    mr(2257, 'dev1', 'feat/tab', 'feat/consent'),
+    mr(2300, 'dev2', 'fix/x', 'dev'),
+    mr(2256, 'dev1', 'feat/consent', 'dev'),
+    { iid: 2400, url: '', info: null },
+  ]);
+  assert.deepEqual(groups.map((g) => [g.author, g.items.map((i) => i.iid), g.stacked]), [
+    ['dev1', [2256, 2257], true],
+    [null, [2300], false],
+    [null, [2400], false],
+  ]);
+  const [low, up] = groups[0].items;
+  assert.equal(relationOf(up.info!, low.info!), 'lower');
+  assert.equal(relationOf(low.info!, up.info!), 'upper');
+  const flat = groupBatch([mr(1, 'a', 'f1', 'dev'), mr(2, 'a', 'f2', 'dev')])[0];
+  assert.deepEqual([flat.items.map((i) => i.iid), flat.stacked], [[1, 2], false]);
+});
+import { buildRecheck, verdictWith } from './verdict.ts';
+
+test('parsePriorReview: свои находки, закрытые треды и голова прошлого резюме', () => {
+  const note = (author: string, body: string, extra: object = {}) => ({ author: { username: author }, body, ...extra });
+  const sha = 'b'.repeat(40);
+  const prior = parsePriorReview('me', [
+    { id: 'd1', notes: [note('me', '**MINOR**: сброс инструментов', { position: { new_path: 'a.ts', new_line: 36 } }), note('dev', 'поправил')] },
+    { id: 'd2', notes: [note('me', '**NIT**: порядок классов'), note('me', '✅ Перепроверено на голове `aaaaaaaa` — ок')] },
+    { id: 'd3', notes: [note('other', '**MAJOR**: чужая находка')] },
+    { id: 'd4', notes: [note('me', `**Вердикт: Needs work** — x\n\n## Код-ревью !7 — голова \`${sha}\``, { created_at: '2026-12-01' })] },
+    { id: 'd5', notes: [note('me', 'просто комментарий')] },
+  ]);
+  assert.equal(prior.prevHead, sha);
+  assert.deepEqual(prior.threads.map((t) => [t.discussionId, t.label, t.closed]), [['d1', 'MINOR', false], ['d2', 'NIT', true]]);
+  assert.deepEqual(prior.threads[0].replies, [{ author: 'dev', body: 'поправил', own: false }]);
+  assert.equal(prior.threads[0].line, 36);
+});
+
+test('buildRecheck: формулировки регламента, молчание не закрывает, BLOCKING доводом не снимается', () => {
+  const t = (label: string, body: string) => ({ discussionId: label, label, path: 'a.ts', line: 1, body }) as any;
+  const r = buildRecheck(
+    [t('MINOR', '**MINOR**: сброс. Детали.'), t('MAJOR', '**MAJOR**: гонка'), t('BLOCKING', '**BLOCKING**: секрет'), t('NIT', '**NIT**: имя')],
+    [
+      { index: 1, status: 'fixed', text: 'сброс убран в useX' },
+      { index: 3, status: 'argument_accepted', text: 'ключ тестовый' },
+      { index: 4, status: 'argument_accepted', text: 'так принято в модуле' },
+    ],
+    'c'.repeat(40),
+  );
+  assert.equal(r[0].reply, '✅ Перепроверено на голове `cccccccc` — сброс убран в useX');
+  assert.equal(r[0].short, 'сброс.');
+  assert.match(r[1].reply, /^❌ Не закрыто на голове `cccccccc`: /);
+  assert.match(r[2].reply, /^❌ Довод не принят: BLOCKING доводом не снимается/);
+  assert.equal(r[3].reply, '✅ Довод принят: так принято в модуле');
+  assert.deepEqual(r.map((x) => x.open), [false, true, true, false]);
+  assert.equal(verdictWith([], r), 'Needs work');
+  assert.equal(verdictWith([], [r[0], r[3]]), 'Approve');
+  assert.equal(verdictWith([{ label: 'NIT' }], [r[0]]), 'Approve with comments');
+});
+
+test('parseDecision: да / нет / исключения / номер MR', () => {
+  assert.deepEqual(parseDecision('да'), { publish: true, except: [], iid: null, all: false });
+  assert.deepEqual(parseDecision('Да, без 2 и 5'), { publish: true, except: [2, 5], iid: null, all: false });
+  assert.deepEqual(parseDecision('публикуй 2256 кроме 4'), { publish: true, except: [4], iid: 2256, all: false });
+  assert.deepEqual(parseDecision('нет'), { publish: false, except: [], iid: null, all: false });
+  assert.deepEqual(parseDecision('не публикуй !2257'), { publish: false, except: [], iid: 2257, all: false });
+  assert.deepEqual(parseDecision('да все'), { publish: true, except: [], iid: null, all: true });
+  assert.deepEqual(parseDecision('Публикуй оба.'), { publish: true, except: [], iid: null, all: true });
+  assert.equal(parseDecision('да, всего два')?.all, false);
+  assert.equal(parseDecision('готово?'), null);
+  assert.equal(parseDecision('данные устарели'), null);
+  assert.equal(parseDecision('привет'), null);
+});
+
+test('threadLine: добавленная, контекстная, удалённая строка и строка вне дельты', () => {
+  const idx = indexDiff(DIFF);
+  const f = (over: object) => finding(over) as any;
+  assert.deepEqual(threadLine(f({ line: 11 }), idx), { path: 'src/a.ts', newLine: 11 });
+  assert.deepEqual(threadLine(f({ line: 10 }), idx), { path: 'src/a.ts', newLine: 10, oldLine: 10 });
+  assert.deepEqual(threadLine(f({ line: 13 }), idx), { path: 'src/a.ts', newLine: 13, oldLine: 12 });
+  assert.deepEqual(threadLine(f({ line: 11, line_side: 'old' }), idx), { path: 'src/a.ts', oldLine: 11 });
+  assert.equal(threadLine(f({ line: 99 }), idx), null);
+  assert.equal(threadLine(f({ path: null, line: null }), idx), null);
+});
+
+test('mergeReviews: объединение, дубли, менее строгая метка', () => {
+  const idx = indexDiff(DIFF);
+  const a = normalize({ overall: 'a', checked: ['a'], findings: [
+    finding({ label: 'MAJOR', line: 11, short: 'сброс выбранных инструментов при смене ведущего' }),
+  ] }, idx);
+  const b = normalize({ overall: 'b', checked: ['b'], findings: [
+    finding({ label: 'MINOR', line: 13, short: 'смена ведущего молча сбрасывает выбранные инструменты' }),
+    finding({ label: 'NIT', path: 'src/new.ts', line: 1, short: 'лишний экспорт константы' }),
+  ] }, idx);
+  const m = mergeReviews([a, b]);
+  assert.deepEqual(m.findings.map((f) => [f.label, f.path, f.foundIn]), [['MINOR', 'src/a.ts', 2], ['NIT', 'src/new.ts', 1]]);
+  assert.equal(m.overall, 'b');
+  assert.equal(verdictOf(m.findings), 'Needs work');
+});
+
+const DIFF = `diff --git a/src/a.ts b/src/a.ts
+index 111..222 100644
+--- a/src/a.ts
++++ b/src/a.ts
+@@ -10,4 +10,5 @@ export function a() {
+ const x = 1;
+-const y = 2;
++const y = 3;
++const z = 4;
+ return x;
+ }
+diff --git a/src/new.ts b/src/new.ts
+new file mode 100644
+--- /dev/null
++++ b/src/new.ts
+@@ -0,0 +1,2 @@
++export const n = 1;
++--- not a header
+`;
+
+test('indexDiff: новые, контекстные и удалённые строки', () => {
+  const idx = indexDiff(DIFF);
+  assert.deepEqual([...idx.get('src/a.ts')!.newLines], [10, 11, 12, 13, 14]);
+  assert.deepEqual([...idx.get('src/a.ts')!.oldLines], [11]);
+  assert.deepEqual([...idx.get('src/new.ts')!.newLines], [1, 2]);
+  assert.equal(diffLineCount(DIFF), 5);
+});
+
+const finding = (over: object) => ({
+  label: 'MINOR', needs_confirmation: false, path: 'src/a.ts', line: 11, line_side: 'new',
+  body: 'текст', short: 'суть', ...over,
+});
+
+test('verdictOf: таблица из REVIEW.md', () => {
+  assert.equal(verdictOf([]), 'Approve');
+  assert.equal(verdictOf([{ label: 'NIT' }]), 'Approve with comments');
+  assert.equal(verdictOf([{ label: 'NIT' }, { label: 'MINOR' }]), 'Needs work');
+  assert.equal(verdictOf([{ label: 'BLOCKING' }]), 'Needs work');
+});
+
+test('normalize: метка в теле, привязка, сортировка', () => {
+  const r = normalize({
+    overall: 'ок',
+    checked: [],
+    findings: [
+      finding({ label: 'NIT', line: 99 }),
+      finding({ label: 'BLOCKING', needs_confirmation: true, body: 'BLOCKING: секрет' }),
+      finding({ label: 'MAJOR', needs_confirmation: true, line: 11, line_side: 'old' }),
+      finding({ path: null, line: null }),
+    ],
+  }, indexDiff(DIFF));
+  assert.deepEqual(r.findings.map((f) => f.label), ['BLOCKING', 'MAJOR', 'MINOR', 'NIT']);
+  assert.equal(r.findings[0].body, '**BLOCKING**: секрет');
+  assert.equal(r.findings[1].body, '**MAJOR** (стоит подтвердить): текст');
+  assert.deepEqual(r.findings.map((f) => f.anchored), [true, true, false, false]);
+  assert.throws(() => normalize({ overall: '', checked: [], findings: [finding({ label: 'CRIT' })] }, new Map()));
+});
+
+test('renderSummary: вердикт первой строкой', () => {
+  const review = normalize({ overall: 'Хорошо.', checked: ['типы'], findings: [finding({ label: 'NIT' })] }, indexDiff(DIFF));
+  const s = renderSummary({ iid: 7, headSha: 'a'.repeat(40), review, draft: true, reviewer: 'lead' });
+  assert.match(s.split('\n')[0], /^\*\*Вердикт: Approve with comments\*\* — \(Draft\) ревью бота/);
+  assert.match(s, /## Код-ревью !7 — голова `a{40}`/);
+});
+
+test('parseMrUrl', () => {
+  assert.deepEqual(parseMrUrl('глянь https://gitlab.example.com/group/project/-/merge_requests/2242/diffs пж'),
+    { iid: 2242, url: 'https://gitlab.example.com/group/project/-/merge_requests/2242' });
+  assert.ok('error' in (parseMrUrl('https://gitlab.example.com/group/other/-/merge_requests/5') as object));
+  assert.deepEqual(
+    parseMrUrl('[https://gitlab.example.com/group/project/-/merge\\_requests/2188](https://gitlab.example.com/group/project/-/merge_requests/2188)'),
+    { iid: 2188, url: 'https://gitlab.example.com/group/project/-/merge_requests/2188' });
+  assert.equal(parseMrUrl('привет'), null);
+  const many = parseMrUrls('https://gitlab.example.com/group/project/-/merge_requests/2256 и https://gitlab.example.com/group/project/-/merge_requests/2257, ещё раз https://gitlab.example.com/group/project/-/merge_requests/2256 и https://gitlab.example.com/group/other/-/merge_requests/1');
+  assert.deepEqual(many.mrs.map((m) => m.iid), [2256, 2257]);
+  assert.equal(many.foreign, 1);
+});
+
+test('annotateDiff: номера строк файла, а не диффа', () => {
+  const a = annotateDiff(DIFF).split('\n');
+  assert.equal(a[0], '=== src/a.ts');
+  assert.ok(a.includes('   10   const x = 1;'));
+  assert.ok(a.includes('  (o11) - const y = 2;'));
+  assert.ok(a.includes('   11 + const y = 3;'));
+  assert.ok(a.includes('    2 + --- not a header'));
+});
+
+import { mentionsUser } from './mattermost.ts';
+
+test('mentionsUser: ревьюер отмечен, а бот с похожим именем — нет', () => {
+  assert.equal(mentionsUser('@alice глянь https://x/-/merge_requests/1', 'alice'), true);
+  assert.equal(mentionsUser('Посмотри, @Alice.', 'alice'), true);
+  assert.equal(mentionsUser('@alice-reviewer проведи ревью', 'alice'), false);
+  assert.equal(mentionsUser('@alice2 привет', 'alice'), false);
+  assert.equal(mentionsUser('@alice-reviewer и @alice', 'alice'), true);
+  assert.equal(mentionsUser('без упоминаний', 'alice'), false);
+});
+
+import { formatDuration, parseAck, parseDigest, renderDigest, withinPingHours, type JournalEvent } from './followup.ts';
+import { hasTaskLink } from './gitlab.ts';
+
+test('сводка: команды, длительности и расчёт реакции', () => {
+  assert.equal(parseDigest('сводка'), 7);
+  assert.equal(parseDigest('/Сводка за 30'), 30);
+  assert.equal(parseDigest('сводка по проекту'), 7);
+  assert.equal(parseDigest('глянь ревью'), null);
+  assert.equal(parseAck('стоп 2259'), 2259);
+  assert.equal(parseAck('принял'), 'all');
+  assert.equal(parseAck('стопка бумаг'), null);
+  assert.equal(formatDuration(30_000), 'меньше минуты');
+  assert.equal(formatDuration(95 * 60_000), '1 ч 35 мин');
+  assert.equal(withinPingHours(new Date(2026, 11, 8, 10, 0), [9, 20]), true); // вторник
+  assert.equal(withinPingHours(new Date(2026, 11, 8, 21, 0), [9, 20]), false);
+  assert.equal(withinPingHours(new Date(2026, 11, 12, 10, 0), [9, 20]), false); // суббота
+
+  const h = 3_600_000;
+  const base = { title: 't', author: 'dev', requester: 'dev', counts: '', headSha: 'a', tokens: 1000, published: true };
+  const events: JournalEvent[] = [
+    { type: 'review', at: 1 * h, requestedAt: 1 * h - 600_000, iid: 10, verdict: 'Needs work', ...base },
+    { type: 'review', at: 4 * h, requestedAt: 3 * h, iid: 10, verdict: 'Approve', ...base, headSha: 'b' },
+    { type: 'resolved', at: 5 * h, iid: 10, pingedAt: 4 * h, pings: 2, how: 'approved' },
+    { type: 'review', at: 6 * h, requestedAt: 6 * h - 300_000, iid: 11, verdict: 'Needs work', ...base },
+  ];
+  const text = renderDigest(events, [], 7 * h, 7);
+  assert.match(text, /\*\*Ревью:\*\* 3 — Needs work: 2, Approve: 1/);
+  assert.match(text, /до Approve:\*\* медиана 1 ч 0 мин/);
+  assert.match(text, /после напоминаний: 1/);
+  assert.match(text, /повторного запроса:\*\* медиана 2 ч 0 мин/);
+  assert.match(text, /!10 @dev — этапов ревью: 2.*ждал правок: 2 ч 0 мин \(кругов правок: 1\)/);
+  // влитый MR правок автора уже не ждёт
+  assert.doesNotMatch(renderDigest(events, [], 7 * h, 7, new Map([[11, { state: 'merged', mergedAt: 6.5 * h }]])), /Ждут правок автора/);
+  assert.match(text, /Ждут правок автора: !11 @dev \(1 ч 0 мин\)/);
+  assert.equal(renderDigest([], [], 7 * h, 7), 'За последние 7 дн. ревью не было.');
+});
+
+test('hasTaskLink: ссылка на Kaiten, в том числе экранированная Mattermost', () => {
+  assert.equal(hasTaskLink('задача https://tracker.example.com/12345', 'tracker\\.example\\.com/'), true);
+  assert.equal(hasTaskLink('[x](https://tracker\\.example\\.com/space/1/card/2)', 'tracker\\.example\\.com/'), true);
+  assert.equal(hasTaskLink('https://gitlab.example.com/group/project/-/merge_requests/1', 'tracker\\.example\\.com/'), false);
+});
+
+import { parseMrNumbers, pickMrs } from './gitlab.ts';
+
+test('MR без ссылки: номер и тред', () => {
+  const url = (n: number) => `https://gitlab.example.com/group/project/-/merge_requests/${n}`;
+  const thread = `@alice ревью ${url(2202)} и ${url(2204)} задача https://tracker.example.com/61234567`;
+  assert.deepEqual(parseMrNumbers('поправил 2202, см. !2204 и https://tracker.example.com/61234'), { bang: [2204], plain: [2202] });
+  assert.deepEqual(parseMrNumbers('созвон в 15:00, версия 1.2.345'), { bang: [], plain: [] });
+  // Случай из чата: ответ в треде с номером.
+  assert.deepEqual(pickMrs('@alice-reviewer @alice поправил 2202', thread, true).map((m) => m.iid), [2202]);
+  // Без номера, но с просьбой — все MR треда; просто реплика — ничего.
+  assert.deepEqual(pickMrs('@alice поправил', thread, false).map((m) => m.iid), [2202, 2204]);
+  assert.deepEqual(pickMrs('@alice спасибо', thread, false), []);
+  // Вне треда: голый номер — только при обращении к боту, «!номер» — всегда.
+  assert.deepEqual(pickMrs('@alice-reviewer поправил 2202', '', true), [{ iid: 2202, url: url(2202) }]);
+  assert.deepEqual(pickMrs('@alice поправил 2202', '', false), []);
+  assert.deepEqual(pickMrs('@alice поправил !2202', '', false).map((m) => m.iid), [2202]);
+});
+
+import { pickRules } from './review.ts';
+
+test('pickRules: тематические правила — только когда дифф затрагивает тему', () => {
+  const all = ['.ai/workflows/REVIEW.md', '.ai/core/CODE_STYLE.md', '.ai/core/MOCKS.md', '.ai/core/CALCULATIONS_BACKEND.md', '.ai/workflows/CHANGE.md'];
+  const plain = pickRules(all, ['src/ui/Title.tsx'], '+++ b/src/ui/Title.tsx\n+export const Title = () => <h1>Привет</h1>;');
+  assert.deepEqual(plain.skip, ['.ai/core/MOCKS.md', '.ai/core/CALCULATIONS_BACKEND.md']);
+  assert.deepEqual(plain.embed, ['.ai/workflows/REVIEW.md', '.ai/core/CODE_STYLE.md', '.ai/workflows/CHANGE.md']);
+  const calc = pickRules(all, ['src/model/metrics.ts'], '+++ b/src/model/metrics.ts\n+const share = orders / views * 100;');
+  assert.deepEqual(calc.skip, ['.ai/core/MOCKS.md']);
+  const mock = pickRules(all, ['src/mocks/jam.ts'], '+++ b/src/mocks/jam.ts\n+export const jam = { id: 1 };');
+  assert.deepEqual(mock.skip, ['.ai/core/CALCULATIONS_BACKEND.md']);
+  // Арифметика только в тесте расчётом не считается.
+  const t = pickRules(all, ['src/a.test.ts'], '+++ b/src/a.test.ts\n+expect(a * 2).toBe(4);');
+  assert.ok(t.skip.includes('.ai/core/CALCULATIONS_BACKEND.md'));
+});
+
+import { splitAnnotated } from './diff.ts';
+
+test('splitAnnotated: части по границам файлов', () => {
+  const file = (name: string, n: number) => [`=== ${name}`, ...Array.from({ length: n }, (_, i) => `  ${i + 1} + x`)].join('\n');
+  const text = ['', file('a.ts', 3), '', file('old.ts → b.ts', 3), '', file('big.ts', 20), '', file('c.ts', 2)].join('\n');
+  const parts = splitAnnotated(text, 10);
+  assert.deepEqual(parts.map((p) => p.files), [['a.ts', 'b.ts'], ['big.ts'], ['c.ts']]);
+  assert.ok(parts[0].text.startsWith('=== a.ts'));
+  assert.equal(splitAnnotated(text, 1000).length, 1);
+});
+
+import { sameSpot } from './publish.ts';
+
+test('номера вне треда и дубли находок', () => {
+  const url = (n: number) => `https://gitlab.example.com/group/project/-/merge_requests/${n}`;
+  const thread = `ревью ${url(2202)} и ${url(2204)}`;
+  // Случай из чата: один номер из треда, второй — новый.
+  assert.deepEqual(pickMrs('@alice-reviewer 2202 уже смержили. я просил посмотреть 2203', thread, true).map((m) => m.iid), [2202, 2203]);
+  assert.deepEqual(pickMrs('@alice 2202 смержили, гляньте 2203', thread, false).map((m) => m.iid), [2202]);
+  assert.ok(sameSpot({ path: 'a.ts', line: 10 }, { path: 'a.ts', line: 12 }));
+  assert.ok(!sameSpot({ path: 'a.ts', line: 10 }, { path: 'a.ts', line: 40 }));
+  assert.ok(!sameSpot({ path: null, line: null }, { path: null, line: null }));
+});
+
+import { buildChatPrompt, cleanReply } from './chat.ts';
+import { asksReview } from './gitlab.ts';
+
+test('чат: упоминание бота не просьба о ревью, ответ без массовых упоминаний', () => {
+  assert.ok(!asksReview('@alice-reviewer ты ничего не опубликовал. так и должно быть?'));
+  assert.ok(asksReview('@alice-reviewer глянь ещё раз'));
+  assert.equal(cleanReply(' Привет, @channel и @all '), 'Привет, channel и all');
+  const prompt = buildChatPrompt({ author: 'bob', message: 'что с ним?', thread: [], addressed: false, botUsername: 'bot', state: [] });
+  assert.match(prompt, /адресовано НЕ тебе/);
+});
+
+test('текст модели не становится быстрым действием GitLab и не выносит пароль из URL', async () => {
+  const { safeNote } = await import('./gitlab.ts');
+  const { redact } = await import('./config.ts');
+  assert.equal(safeNote('ок\n/approve\n  /merge').includes('\n/approve'), false);
+  assert.match(safeNote('путь src/a.ts и a/b'), /src\/a\.ts и a\/b/);
+  assert.equal(redact('fatal: https://user:hunter2@gitlab.example.com/x.git'), 'fatal: https://***@gitlab.example.com/x.git');
+});

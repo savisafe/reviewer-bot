@@ -1,0 +1,14 @@
+{
+  "name": "reviewer-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Mattermost-бот: код-ревью merge request'ов GitLab через Claude Code",
+  "license": "MIT",
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node --env-file=.env src/main.ts",
+    "review": "node --env-file-if-exists=.env src/cli.ts",
+    "test": "node --env-file=test.env --test src/*.test.ts"
+  }
+}
