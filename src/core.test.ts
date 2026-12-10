@@ -338,3 +338,18 @@ test('объявления из диффа — кандидаты для пои�
   ].join('\n');
   assert.deepEqual(declaredNames(diff), ['formatPercent', 'buildColumns', 'UserTable']);
 });
+
+test('строка покрытия различает новые файлы, открытые с диска и виденные только по диффу', async () => {
+  const { coverageNote } = await import('./pipeline.ts');
+  const diff = [
+    'diff --git a/src/New.tsx b/src/New.tsx', 'new file mode 100644', '+export const New = 1;',
+    'diff --git a/src/Old.tsx b/src/Old.tsx', '+x',
+    'diff --git a/src/Seen.ts b/src/Seen.ts', '+y',
+    'diff --git a/src/Old.test.tsx b/src/Old.test.tsx', '+z',
+  ].join('\n');
+  const trace = ['+ 3с  Read  code/src/Seen.ts:40', '+ 4с  Read  code/src/shared/util.ts', '+ 5с  Grep  «x» в code/src', '+ 6с  Glob  **/*.ts в code'];
+  assert.equal(
+    coverageNote(['src/New.tsx', 'src/Old.tsx', 'src/Seen.ts', 'src/Old.test.tsx'], diff, trace, 30),
+    'покрытие: изменённых файлов с кодом — 3 (1 новых — целиком в диффе, 1 открыто с диска, 1 — только правки и ±30 строк вокруг); вне диффа открыто файлов: 1, поисков по репозиторию: 2',
+  );
+});

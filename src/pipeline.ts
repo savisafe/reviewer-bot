@@ -52,6 +52,35 @@ const usageOf = (usage: any): Tokens => {
   return { ...t, total: t.input + t.cacheWrite + t.cacheRead + t.output };
 };
 
+/**
+ * Строка о покрытии. Изменённый файл с кодом модель видит одним из трёх способов: новый файл целиком
+ * лежит в диффе; существующий она открыла с диска; иначе — только правки с контекстом вокруг.
+ * Отдельно — работа вне диффа: сколько соседних файлов открыто и сколько было поисков.
+ */
+export function coverageNote(files: string[], diff: string, trace: string[], context = config.diffContext): string {
+  const code = files.filter((f) => /\.(tsx?|jsx?|mjs|cjs|vue|svelte|scss|css)$/.test(f) && !/\.(test|spec|stories)\./.test(f));
+  const added = new Set<string>();
+  let current = '';
+  for (const line of diff.split('\n')) {
+    const head = line.match(/^diff --git a\/.+ b\/(.+)$/);
+    if (head) current = head[1];
+    else if (line.startsWith('new file mode') && current) added.add(current);
+  }
+  const read = new Set(trace.flatMap((l) => l.match(/Read\s+code\/(\S.*?)(?::\d+)?$/)?.[1] ?? []));
+  const searches = trace.filter((l) => /\s(Grep|Glob)\s/.test(l)).length;
+  const whole = code.filter((f) => added.has(f)).length;
+  const opened = code.filter((f) => !added.has(f) && read.has(f)).length;
+  const byDiff = code.length - whole - opened;
+  const outside = [...read].filter((f) => !files.includes(f)).length;
+  const parts = [
+    whole ? `${whole} новых — целиком в диффе` : '',
+    opened ? `${opened} открыто с диска` : '',
+    byDiff ? `${byDiff} — только правки и ±${context} строк вокруг` : '',
+  ].filter(Boolean);
+  return `покрытие: изменённых файлов с кодом — ${code.length}${parts.length ? ` (${parts.join(', ')})` : ''}; ` +
+    `вне диффа открыто файлов: ${outside}, поисков по репозиторию: ${searches}`;
+}
+
 const num = (x: number) => x.toLocaleString('ru-RU');
 
 /** «612 345 токенов (вход 30 · запись в кэш 95 000 · чтение из кэша 510 000 · выход 7 315)». */
@@ -230,13 +259,8 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
           ` → ${review.findings.length} после объединения, из них ${once} только в одном проходе`,
       );
     }
-    // Честность покрытия: сколько изменённых файлов с кодом модель открыла целиком.
-    if (!prior.length) {
-      const code = co.files.filter((f) => /\.(tsx?|jsx?|mjs|cjs|vue|scss|css)$/.test(f) && !/\.(test|spec)\./.test(f));
-      const opened = new Set(passes.flatMap((p) => p.run.trace).flatMap((l) => l.match(/Read\s+code\/(\S.*?)(?::\d+)?$/)?.[1] ?? []));
-      const unread = code.filter((f) => !opened.has(f));
-      if (unread.length) notes.push(`модель открыла целиком ${code.length - unread.length} из ${code.length} изменённых файлов с кодом; остальные проверены только по диффу`);
-    }
+    // Честность покрытия: что модель видела целиком, что только по диффу и сколько искала вокруг.
+    notes.push(coverageNote(co.files, co.diff, passes.flatMap((p) => p.run.trace)));
 
     const floating = review.findings.filter((f) => f.path && !f.anchored).length;
     if (floating) notes.push(`${floating} находок со строкой вне дельты — уйдут отдельными тредами`);
