@@ -324,3 +324,17 @@ test('текст модели не становится быстрым дейс�
   assert.match(safeNote('путь src/a.ts и a/b'), /src\/a\.ts и a\/b/);
   assert.equal(redact('fatal: https://user:hunter2@gitlab.example.com/x.git'), 'fatal: https://***@gitlab.example.com/x.git');
 });
+
+test('объявления из диффа — кандидаты для поиска дублей', async () => {
+  const { declaredNames } = await import('./context.ts');
+  const diff = [
+    '+export const formatPercent = (v: number) => v;',
+    '+function buildColumns() {}',
+    '+export default async function UserTable() {}',
+    '+  const inner = 1;',
+    '+type Props = {};',
+    '-export const removedThing = 1;',
+    ' export const untouched = 1;',
+  ].join('\n');
+  assert.deepEqual(declaredNames(diff), ['formatPercent', 'buildColumns', 'UserTable']);
+});

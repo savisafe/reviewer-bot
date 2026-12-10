@@ -52,6 +52,8 @@ export interface Checkout {
   /** Ре-ревью: изменения с головы прошлого ревью. null — прошлой головы нет или она недоступна. */
   deltaPath: string | null;
   deltaFiles: string[];
+  /** Блок промпта о том, что уже есть в репозитории: кандидаты в дубли и опись общего кода. */
+  context?: string;
   cleanup: () => Promise<void>;
 }
 

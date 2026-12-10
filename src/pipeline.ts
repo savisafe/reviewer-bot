@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.ts';
+import { repoContext } from './context.ts';
 import { diffLineCount, indexDiff, splitAnnotated } from './diff.ts';
 import { fetchMrInfo, fetchPriorReview, type MrInfo } from './gitlab.ts';
 import { checkoutMr, mrDiff } from './repo.ts';
@@ -126,6 +127,8 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
       });
     }
 
+    co.context = await repoContext(co).catch((e) => (notes.push(`контекст репозитория не собран: ${(e as Error).message}`), ''));
+
     // Один проход: ревью и проверка ответа, с одним повтором на негодный ответ.
     const onePass = async (focus?: Focus): Promise<{ run: ReviewRun; review: ModelReview }> => {
       let run = await runReview(co, info, prior, related, focus);
@@ -162,9 +165,14 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
       jobs = [parts.length && fits ? whole : undefined];
     } else {
       const parts = await cut(co.diffPath, 'full');
-      jobs = parts.length > 1 ? parts : Array.from({ length: config.reviewPasses }, () => parts[0]);
+      // Аудит — отдельный проход по тому же диффу: дубли и сверка с каждым пунктом регламента.
+      const audits: Focus[] = config.auditPass ? parts.map((p) => ({ ...p, mode: 'audit' as const })) : [];
+      jobs = parts.length > 1
+        ? [...parts, ...audits]
+        : [...Array.from({ length: Math.max(1, config.reviewPasses - audits.length) }, () => parts[0]), ...audits];
     }
     const chunked = jobs.length > 1 && jobs[0]?.of !== 1;
+    const audited = jobs.some((j) => j?.mode === 'audit');
     const planned = jobs.length;
 
     // Не больше четырёх проходов разом. Первый стартует сразу, остальные — с задержкой:
@@ -193,7 +201,7 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
     }
 
     const review = mergeReviews(passes.map((p) => p.review));
-    if (chunked) {
+    if (chunked || audited) {
       // Части не пересекаются: «найдено в 1 из N проходов» тут ничего не значит, а «Проверено» складывается.
       for (const f of review.findings) { delete f.foundIn; delete f.passes; }
       review.checked = passes.flatMap((p) => p.review.checked);
@@ -212,7 +220,9 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
       usageOf(null),
     );
     if (chunked) {
-      notes.push(`дифф большой — проверен ${planned} частями по файлам, находок по частям: ${passes.map((p) => p.review.findings.length).join(' + ')}`);
+      notes.push(`дифф большой — проверен ${audited ? planned / 2 : planned} частями по файлам${audited ? ', каждая — ревью и аудит дублей и регламента' : ''}, находок по проходам: ${passes.map((p) => p.review.findings.length).join(' + ')}`);
+    } else if (audited) {
+      notes.push(`проходов: ${passes.length} (ревью и аудит дублей и регламента), находок по проходам: ${passes.map((p) => p.review.findings.length).join(' + ')} → ${review.findings.length} после объединения`);
     } else if (passes.length > 1) {
       const once = review.findings.filter((f) => f.foundIn === 1).length;
       notes.push(

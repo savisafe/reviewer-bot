@@ -47,6 +47,10 @@ export const config = {
   passStaggerMs: Math.max(0, Number(env('PASS_STAGGER_SEC', '12')) || 0) * 1000,
   /** Сколько строк размеченного диффа отдавать одному проходу; больше — дифф делится на части по файлам. */
   chunkLines: Math.max(200, Number(env('CHUNK_LINES', '1500')) || 1500),
+  /** Отдельный проход-аудит: поиск дублей и сверка диффа с каждым пунктом регламента. AUDIT_PASS=off — выключить. */
+  auditPass: env('AUDIT_PASS', 'on').toLowerCase() !== 'off',
+  /** Каталоги общего кода: их экспорты вшиваются в промпт описью, чтобы модель видела готовые аналоги. */
+  inventoryDirs: list('INVENTORY_DIRS').map((d) => d.replace(/\/+$/, '')),
   /** Строк неизменённого кода вокруг каждой правки в диффе для модели (git по умолчанию даёт 3). */
   diffContext: Math.min(200, Math.max(3, Number(env('DIFF_CONTEXT', '30')) || 30)),
   maxDiffLines: Math.max(1, Number(env('MAX_DIFF_LINES', '15000')) || 15000),
