@@ -73,11 +73,11 @@ export function cleanReply(text: string): string {
   return clip(text.trim().replace(/@(channel|all|here|everyone)\b/gi, '$1'), 1200);
 }
 
-/** Спрашивает модель. Без инструментов и без доступа к файлам: на входе только текст чата. */
-export async function decide(input: ChatInput, timeoutMs = 60_000): Promise<ChatDecision> {
+/** Один вопрос маленькой модели с ответом по схеме. Без инструментов и без доступа к файлам. */
+export async function askModel(prompt: string, jsonSchema: object, timeoutMs = 60_000): Promise<any> {
   const args = [
     '-p', '--output-format', 'json',
-    '--json-schema', JSON.stringify(schema),
+    '--json-schema', JSON.stringify(jsonSchema),
     '--tools', '',
     '--permission-mode', 'dontAsk',
     '--setting-sources', 'user',
@@ -89,7 +89,7 @@ export async function decide(input: ChatInput, timeoutMs = 60_000): Promise<Chat
     const child = spawn('claude', args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     let err = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('модель не ответила за минуту')); }, timeoutMs);
+    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`модель не ответила за ${Math.round(timeoutMs / 1000)} с`)); }, timeoutMs);
     child.stdout.on('data', (d) => (buf += d));
     child.stderr.on('data', (d) => (err += d));
     child.on('error', (e) => { clearTimeout(timer); reject(e); });
@@ -97,11 +97,17 @@ export async function decide(input: ChatInput, timeoutMs = 60_000): Promise<Chat
       clearTimeout(timer);
       code === 0 ? resolve(buf) : reject(new Error(`claude завершился с кодом ${code}: ${err.trim().slice(0, 300)}`));
     });
-    child.stdin.end(buildChatPrompt(input));
+    child.stdin.end(prompt);
   });
   const result = JSON.parse(out);
   let data = result.structured_output;
   if (data == null && typeof result.result === 'string') data = JSON.parse(result.result.match(/\{[\s\S]*\}/)?.[0] ?? 'null');
+  return data;
+}
+
+/** Решает, что сделать с репликой в чате: взять MR в ревью или ответить. */
+export async function decide(input: ChatInput, timeoutMs = 60_000): Promise<ChatDecision> {
+  const data = await askModel(buildChatPrompt(input), schema, timeoutMs);
   if (!data || !Array.isArray(data.review)) throw new Error('модель вернула негодный ответ');
   return {
     review: [...new Set((data.review as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n > 0))],

@@ -90,7 +90,9 @@ export async function checkoutMr(
     `+refs/merge-requests/${iid}/head:refs/mr/${iid}`,
   ]);
   const headSha = (await git(dir, ['rev-parse', `refs/mr/${iid}`])).trim();
-  const baseSha = (await git(dir, ['merge-base', `origin/${mrTarget}`, headSha])).trim();
+  const baseSha = config.replayBase
+    ? (await git(dir, ['rev-parse', `${config.replayBase}^{commit}`])).trim()
+    : (await git(dir, ['merge-base', `origin/${mrTarget}`, headSha])).trim();
 
   const runDir = path.join(config.dataDir, 'runs', `${iid}-${headSha.slice(0, 8)}`);
   const worktree = path.join(runDir, 'code');

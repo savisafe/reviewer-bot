@@ -353,3 +353,17 @@ test('строка покрытия различает новые файлы, о
     'покрытие: изменённых файлов с кодом — 3 (1 новых — целиком в диффе, 1 открыто с диска, 1 — только правки и ±30 строк вокруг); вне диффа открыто файлов: 1, поисков по репозиторию: 2',
   );
 });
+
+test('повторы одной находки склеиваются: остаётся привязанная к строке, метка — менее строгая', async () => {
+  const { collapse } = await import('./dedupe.ts');
+  const f = (label: string, path: string | null, line: number | null, anchored = false) =>
+    ({ label, needs_confirmation: false, path, line, line_side: 'new', body: `тело ${label}`, short: 's', anchored }) as any;
+  const out = collapse(
+    [f('MAJOR', null, null), f('MINOR', 'a.ts', 5, true), f('MAJOR', 'b.ts', 9, true), f('NIT', 'c.ts', 1, true)],
+    [[1, 2, 3], [4], [9, 4]],
+  );
+  assert.equal(out.length, 2);
+  assert.deepEqual([out[0].label, out[0].path, out[0].line], ['MINOR', 'a.ts', 5]);
+  assert.match(out[0].body, /То же замечание относится к: `b\.ts:9`\./);
+  assert.equal(out[1].path, 'c.ts');
+});

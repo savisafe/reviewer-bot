@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.ts';
 import { repoContext } from './context.ts';
+import { dedupe } from './dedupe.ts';
 import { diffLineCount, indexDiff, splitAnnotated } from './diff.ts';
 import { fetchMrInfo, fetchPriorReview, type MrInfo } from './gitlab.ts';
 import { checkoutMr, mrDiff } from './repo.ts';
@@ -105,7 +106,10 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
   }
   if (!info) notes.push('GITLAB_TOKEN не задан: Draft, ревьюеры и существующие треды не учтены');
   if (info) {
-    if (info.state !== 'opened') throw new Refusal(`MR в состоянии «${info.state}», ревьюить нечего`);
+    if (config.replayBase) {
+      info.discussions = [];
+      notes.push(`эксперимент: ревью от коммита ${config.replayBase.slice(0, 8)} как первое, прошлые ревью и треды не учтены`);
+    } else if (info.state !== 'opened') throw new Refusal(`MR в состоянии «${info.state}», ревьюить нечего`);
     if (info.targetBranch !== config.targetBranch) {
       notes.push(
         `MR стоит стеком: цель — \`${info.targetBranch}\`, а не \`${config.targetBranch}\`. Ревью только его собственных изменений поверх этой ветки; ` +
@@ -117,7 +121,7 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
   }
 
   // Ре-ревью (REVIEW.md, п. 3): в MR уже есть треды этого аккаунта, а голова с тех пор изменилась.
-  const priorReview = await fetchPriorReview(iid);
+  const priorReview = config.replayBase ? null : await fetchPriorReview(iid);
   const co = await checkoutMr(iid, priorReview?.prevHead ?? null, info?.targetBranch ?? config.targetBranch);
   const sameHead = Boolean(priorReview?.prevHead && priorReview.prevHead === co.headSha);
   const prior = priorReview && !sameHead ? priorReview.threads.filter((t) => !t.closed) : [];
@@ -230,6 +234,13 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
     }
 
     const review = mergeReviews(passes.map((p) => p.review));
+    // Части и проходы независимы: один дефект, общий для MR, они называют каждый по-своему.
+    if (passes.length > 1) {
+      const d = await dedupe(review.findings);
+      review.findings = d.findings;
+      if (d.removed) notes.push(`склеено повторов одной находки между проходами: ${d.removed}`);
+      if (d.error) notes.push(`повторы между проходами не проверены: ${d.error}`);
+    }
     if (chunked || audited) {
       // Части не пересекаются: «найдено в 1 из N проходов» тут ничего не значит, а «Проверено» складывается.
       for (const f of review.findings) { delete f.foundIn; delete f.passes; }
