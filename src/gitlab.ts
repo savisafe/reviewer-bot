@@ -3,6 +3,8 @@ import { config, redact } from './config.ts';
 export interface MrRef {
   iid: number;
   url: string;
+  /** Проект MR; у основного проекта поля нет. */
+  project?: string;
 }
 
 export interface MrInfo {
@@ -25,19 +27,27 @@ export interface MrInfo {
 export function parseMrUrls(text: string): { mrs: MrRef[]; foreign: number } {
   // Mattermost присылает вставленную ссылку как [текст](url) с экранированием: merge\\_requests.
   const re = /https?:\/\/([\w.-]+(?::\d+)?)\/([\w.\/-]+?)\/-\/merge_requests\/(\d+)/g;
-  const mrs = new Map<number, MrRef>();
+  const mrs = new Map<string, MrRef>();
   let foreign = 0;
   for (const [, host, project, iid] of text.replace(/\\/g, '').matchAll(re)) {
-    if (host !== config.gitlabHost || project !== config.gitlabProject) foreign++;
-    else mrs.set(Number(iid), { iid: Number(iid), url: `https://${host}/${project}/-/merge_requests/${iid}` });
+    const known = host === config.gitlabHost ? config.projects.find((p) => p.path === project) : undefined;
+    if (!known) foreign++;
+    else mrs.set(`${project}!${iid}`, mrRef(Number(iid), known.path));
   }
   return { mrs: [...mrs.values()], foreign };
 }
 
-export const mrRef = (iid: number): MrRef => ({
-  iid,
-  url: `https://${config.gitlabHost}/${config.gitlabProject}/-/merge_requests/${iid}`,
-});
+/** MR по номеру. project — путь проекта; без него — основной. */
+export function mrRef(iid: number, project?: string): MrRef {
+  const p = config.projects.find((x) => x.path === project) ?? config.projects[0];
+  return { iid, url: `https://${config.gitlabHost}/${p.path}/-/merge_requests/${iid}`, ...(p.primary ? {} : { project: p.path }) };
+}
+
+/** Проект для номера, названного без ссылки: если все MR треда из одного проекта — он, иначе основной. */
+export function projectOf(inThread: MrRef[]): string | undefined {
+  const all = [...new Set(inThread.map((m) => m.project))];
+  return all.length === 1 ? all[0] : undefined;
+}
 
 /** Номера MR, названные без ссылки: «!2202» — bang, голое «2202» (3–5 цифр) — plain. Ссылки не считаются. */
 export function parseMrNumbers(text: string): { bang: number[]; plain: number[] } {
@@ -65,7 +75,7 @@ export function pickMrs(message: string, thread: string, addressed: boolean): Mr
   if (named.length) {
     // Номер из треда берётся со своей ссылкой; остальные названные — по номеру.
     const allowed = addressed ? named : named.filter((n) => bang.includes(n) || inThread.some((mr) => mr.iid === n));
-    return allowed.map((n) => inThread.find((mr) => mr.iid === n) ?? mrRef(n));
+    return allowed.map((n) => inThread.find((mr) => mr.iid === n) ?? mrRef(n, projectOf(inThread)));
   }
   return inThread.length && asksReview(message) ? inThread : [];
 }
@@ -74,7 +84,7 @@ export function pickMrs(message: string, thread: string, addressed: boolean): Mr
 export function parseMrUrl(text: string): MrRef | { error: string } | null {
   const { mrs, foreign } = parseMrUrls(text);
   if (mrs.length) return mrs[0];
-  return foreign ? { error: `пока умею только ${config.gitlabProject}` } : null;
+  return foreign ? { error: `пока умею только ${config.projectNames}` } : null;
 }
 
 /**

@@ -282,7 +282,7 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
     const recheck = buildRecheck(prior, review.threads ?? [], co.headSha);
     const stillOpen = recheck.filter((r) => r.open);
 
-    const archiveDir = path.join(config.dataDir, 'reviews', `${iid}-${co.headSha.slice(0, 8)}-${Date.now().toString(36)}`);
+    const archiveDir = path.join(config.dataDir, 'reviews', `${config.scope}${iid}-${co.headSha.slice(0, 8)}-${Date.now().toString(36)}`);
     const result: ReviewResult = {
       iid,
       headSha: co.headSha,

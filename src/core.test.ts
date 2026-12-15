@@ -237,7 +237,7 @@ test('сводка: команды, длительности и расчёт р�
   assert.match(text, /повторного запроса:\*\* медиана 2 ч 0 мин/);
   assert.match(text, /!10 @dev — этапов ревью: 2.*ждал правок: 2 ч 0 мин \(кругов правок: 1\)/);
   // влитый MR правок автора уже не ждёт
-  assert.doesNotMatch(renderDigest(events, [], 7 * h, 7, new Map([[11, { state: 'merged', mergedAt: 6.5 * h }]])), /Ждут правок автора/);
+  assert.doesNotMatch(renderDigest(events, [], 7 * h, 7, new Map([["!11", { state: 'merged', mergedAt: 6.5 * h }]])), /Ждут правок автора/);
   assert.match(text, /Ждут правок автора: !11 @dev \(1 ч 0 мин\)/);
   assert.equal(renderDigest([], [], 7 * h, 7), 'За последние 7 дн. ревью не было.');
 });
@@ -366,4 +366,45 @@ test('повторы одной находки склеиваются: оста�
   assert.deepEqual([out[0].label, out[0].path, out[0].line], ['MINOR', 'a.ts', 5]);
   assert.match(out[0].body, /То же замечание относится к: `b\.ts:9`\./);
   assert.equal(out[1].path, 'c.ts');
+});
+
+import { config, mrLabel, withProject } from './config.ts';
+import { nextWorkStart, offHoursReply, withinWorkHours } from './followup.ts';
+
+test('несколько проектов: ссылки, имена и настройки по проекту', () => {
+  const { mrs, foreign } = parseMrUrls(
+    'https://gitlab.example.com/group/project/-/merge_requests/7 https://gitlab.example.com/group/second-app/-/merge_requests/7 https://gitlab.example.com/group/other/-/merge_requests/7',
+  );
+  assert.equal(foreign, 1);
+  assert.deepEqual(mrs.map((m) => m.project), [undefined, 'group/second-app']);
+  assert.equal(mrLabel(7), '!7');
+  assert.equal(mrLabel(7, 'group/second-app'), 'second-app!7');
+  // Номер без ссылки в треде чужого проекта относится к этому проекту.
+  const thread = 'https://gitlab.example.com/group/second-app/-/merge_requests/41';
+  assert.equal(pickMrs('@alice-reviewer поправил 41', thread, true)[0].project, 'group/second-app');
+  assert.equal(pickMrs('@alice-reviewer поправил 142', thread, true)[0].url, 'https://gitlab.example.com/group/second-app/-/merge_requests/142');
+  assert.equal(config.targetBranch, 'main');
+  withProject('group/second-app', () => {
+    assert.equal(config.gitlabProject, 'group/second-app');
+    assert.equal(config.targetBranch, 'trunk');
+    assert.deepEqual(config.rulesFiles, ['REVIEW.md']);
+    assert.equal(config.scope, 'second-app-');
+  });
+});
+
+test('нерабочее время: когда бот возьмёт MR', () => {
+  const at = (s: string) => new Date(s);
+  const hours: [number, number] = [9, 20];
+  assert.equal(withinWorkHours(at('2026-12-15T12:00:00'), hours), true); // вторник
+  assert.equal(withinWorkHours(at('2026-12-15T21:00:00'), hours), false);
+  assert.equal(withinWorkHours(at('2026-12-19T12:00:00'), hours), false); // суббота
+  assert.equal(withinWorkHours(at('2026-12-19T12:00:00'), null), true);
+  assert.equal(nextWorkStart(at('2026-12-18T21:00:00'), hours).getDate(), 21); // пятница вечер → понедельник
+  assert.match(offHoursReply('!5', at('2026-12-15T21:00:00'), hours), /^Рабочий день закончен — возьму !5 завтра в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-15T07:00:00'), hours), /^Рабочий день ещё не начался — возьму !5 сегодня в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-18T21:00:00'), hours), /^Рабочий день закончен — возьму !5 в понедельник в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-19T12:00:00'), hours), /^Сегодня выходной — возьму !5 в понедельник/);
+  assert.equal(parseDigest('сводка за месяц'), 30);
+  assert.equal(parseDigest('сводка за 30 дней'), 30);
+  assert.equal(parseDigest('сводка за неделю'), 7);
 });

@@ -1,5 +1,6 @@
 // Комплект MR: несколько ссылок в одном сообщении от одного автора считаются связанными
 // и ревьюятся вместе — в порядке стека и со знанием друг о друге.
+import { withProject } from './config.ts';
 import { fetchMrInfo, type MrInfo, type MrRef } from './gitlab.ts';
 
 export interface BatchItem extends MrRef {
@@ -39,7 +40,8 @@ export function groupBatch(items: BatchItem[]): BatchGroup[] {
   const groups: BatchGroup[] = [];
   for (const item of items) {
     const author = item.info?.author || null;
-    const group = author ? groups.find((g) => g.author === author) : undefined;
+    // Комплект — MR одного автора в одном проекте: стек между проектами невозможен.
+    const group = author ? groups.find((g) => g.author === author && g.items[0].project === item.project) : undefined;
     if (group) group.items.push(item);
     else groups.push({ author, items: [item], stacked: false });
   }
@@ -57,7 +59,7 @@ export function groupBatch(items: BatchItem[]): BatchGroup[] {
 /** Читает метаданные всех MR из сообщения и раскладывает их по комплектам. */
 export async function planBatch(mrs: MrRef[]): Promise<BatchGroup[]> {
   const items = await Promise.all(
-    mrs.map(async (mr): Promise<BatchItem> => ({ ...mr, info: await fetchMrInfo(mr.iid).catch(() => null) })),
+    mrs.map(async (mr): Promise<BatchItem> => ({ ...mr, info: await withProject(mr.project, () => fetchMrInfo(mr.iid)).catch(() => null) })),
   );
   return groupBatch(items);
 }

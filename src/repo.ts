@@ -18,7 +18,7 @@ const exists = (p: string) => fs.access(p).then(() => true, () => false);
 /** Сколько строк контекста вокруг каждой правки видит модель. */
 const WIDE = `-U${config.diffContext}`;
 
-const repoDir = () => path.join(config.dataDir, 'repo');
+const repoDir = () => path.join(config.dataDir, `${config.scope}repo`);
 
 /** Свой клон: рабочий клон разработчика не трогаем, из него берём только URL и объекты. */
 async function ensureRepo(): Promise<string> {
@@ -94,7 +94,7 @@ export async function checkoutMr(
     ? (await git(dir, ['rev-parse', `${config.replayBase}^{commit}`])).trim()
     : (await git(dir, ['merge-base', `origin/${mrTarget}`, headSha])).trim();
 
-  const runDir = path.join(config.dataDir, 'runs', `${iid}-${headSha.slice(0, 8)}`);
+  const runDir = path.join(config.dataDir, 'runs', `${config.scope}${iid}-${headSha.slice(0, 8)}`);
   const worktree = path.join(runDir, 'code');
   const rulesDir = path.join(runDir, 'rules');
   await removeRun(dir, runDir, worktree);
@@ -117,6 +117,8 @@ export async function checkoutMr(
       child.stdin!.end(tar);
     });
   }
+  // Правила с машины бота — поверх: так ревьюится проект, в котором своего регламента ещё нет.
+  if (config.rulesLocal) await fs.cp(config.rulesLocal, rulesDir, { recursive: true });
 
   // От merge-base до головы: чистая дельта ветки, без подмешанных merge-коммитов target.
   const diff = await git(dir, ['diff', '--no-color', '--no-ext-diff', `${baseSha}..${headSha}`]);

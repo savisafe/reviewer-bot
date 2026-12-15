@@ -1,10 +1,11 @@
 // Журнал событий, повторные пинги ревьюеру до Approve и сводка по скорости реакции.
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { config } from './config.ts';
+import { config, mrKey, mrLabel, projectField, withProject } from './config.ts';
 import { fetchApproval, type MergeInfo } from './gitlab.ts';
 
-export type JournalEvent =
+/** project — проект MR; у основного проекта поля нет. */
+export type JournalEvent = { project?: string } & (
   | {
       type: 'review'; at: number; iid: number; title: string; author: string; requester: string;
       verdict: string; counts: string; headSha: string;
@@ -17,11 +18,13 @@ export type JournalEvent =
       type: 'resolved'; at: number; iid: number; pingedAt: number; pings: number;
       /** approved — ревьюер поставил Approve; ack — ответил боту; остальное — MR ушёл сам. */
       how: 'approved' | 'merged' | 'closed' | 'new_head' | 'ack' | 'gave_up';
-    };
+    }
+);
 
 /** MR, по которому ревьюеру отправлен пинг «готов к Approve» и ждётся реакция. */
 export interface Watch {
   iid: number;
+  project?: string;
   url: string;
   title: string;
   author: string;
@@ -37,7 +40,8 @@ const watchFile = () => path.join(config.dataDir, 'watch.json');
 
 export async function record(event: JournalEvent): Promise<void> {
   await fs.mkdir(config.dataDir, { recursive: true });
-  await fs.appendFile(journalFile(), JSON.stringify(event) + '\n');
+  // Проект берётся из контекста, в котором идёт работа над MR.
+  await fs.appendFile(journalFile(), JSON.stringify({ ...event, ...projectField() }) + '\n');
 }
 
 export async function readJournal(): Promise<JournalEvent[]> {
@@ -79,7 +83,14 @@ export function withinPingHours(now: Date, hours = config.pingHours): boolean {
  */
 export async function tick(list: Watch[], send: (text: string) => Promise<unknown>, now = Date.now()): Promise<Watch[]> {
   const keep: Watch[] = [];
-  for (const w of list) {
+  for (const w of list) await withProject(w.project, () => tickOne(w, keep, send, now));
+  return keep;
+}
+
+async function tickOne(w: Watch, keep: Watch[], send: (text: string) => Promise<unknown>, now: number): Promise<void> {
+  const name = mrLabel(w.iid, w.project);
+  const approve = `glab mr approve ${w.iid} --sha ${w.headSha}${w.project ? ` -R ${w.project}` : ''}`;
+  {
     let how: 'approved' | 'merged' | 'closed' | 'new_head' | 'gave_up' | null = null;
     try {
       const s = await fetchApproval(w.iid, config.reviewerUsername);
@@ -88,32 +99,55 @@ export async function tick(list: Watch[], send: (text: string) => Promise<unknow
       else if (s.state !== 'opened') how = 'closed';
       else if (s.headSha !== w.headSha) how = 'new_head';
     } catch (e) {
-      console.error(`!${w.iid}: проверка Approve: ${(e as Error).message}`);
+      console.error(`${name}: проверка Approve: ${(e as Error).message}`);
       keep.push(w);
-      continue;
+      return;
     }
     if (!how && w.pings >= config.pingMax && now - w.lastPingAt >= config.pingRepeatMs) how = 'gave_up';
     if (how) {
       await record({ type: 'resolved', at: now, iid: w.iid, pingedAt: w.pingedAt, pings: w.pings, how });
       if (how === 'new_head') {
-        await send(`!${w.iid}: автор запушил новые коммиты после ревью — Approve по старой голове больше не актуален, напоминания снял. Нужен новый запрос ревью.`);
+        await send(`${name}: автор запушил новые коммиты после ревью — Approve по старой голове больше не актуален, напоминания снял. Нужен новый запрос ревью.`);
       } else if (how === 'gave_up') {
-        await send(`!${w.iid} так и ждёт Approve уже ${formatDuration(now - w.pingedAt)} — больше не напоминаю. [Открыть MR](${w.url})`);
+        await send(`${name} так и ждёт Approve уже ${formatDuration(now - w.pingedAt)} — больше не напоминаю. [Открыть MR](${w.url})`);
       }
-      continue;
+      return;
     }
     if (now - w.lastPingAt >= config.pingRepeatMs && withinPingHours(new Date(now))) {
       w.pings += 1;
       w.lastPingAt = now;
       await record({ type: 'ping', at: now, iid: w.iid, n: w.pings });
       await send(
-        `:bell: Напоминание ${w.pings - 1}: [!${w.iid}](${w.url}) «${w.title}» (автор @${w.author}) ждёт Approve уже ${formatDuration(now - w.pingedAt)}.\n` +
-          `Поставить: \`glab mr approve ${w.iid} --sha ${w.headSha}\` · не напоминать: «стоп ${w.iid}»`,
+        `:bell: Напоминание ${w.pings - 1}: [${name}](${w.url}) «${w.title}» (автор @${w.author}) ждёт Approve уже ${formatDuration(now - w.pingedAt)}.\n` +
+          `Поставить: \`${approve}\` · не напоминать: «стоп ${w.iid}»`,
       );
     }
     keep.push(w);
   }
-  return keep;
+}
+
+/** Идёт ли рабочий день: будни, часы из WORK_HOURS. WORK_HOURS=off — рабочий день всегда. */
+export function withinWorkHours(now: Date, hours = config.workHours): boolean {
+  return !hours || withinPingHours(now, hours);
+}
+
+/** Начало ближайшего рабочего дня после now. */
+export function nextWorkStart(now: Date, hours: [number, number] = config.workHours ?? [9, 20]): Date {
+  const d = new Date(now);
+  if (d.getHours() >= hours[0]) d.setDate(d.getDate() + 1);
+  d.setHours(hours[0], 0, 0, 0);
+  while (d.getDay() === 0 || d.getDay() === 6) d.setDate(d.getDate() + 1);
+  return d;
+}
+
+/** Ответ на просьбу в нерабочее время: «Рабочий день закончен — возьму завтра в 9:00». */
+export function offHoursReply(names: string, now: Date, hours: [number, number] = config.workHours ?? [9, 20]): string {
+  const start = nextWorkStart(now, hours);
+  const days = Math.round((new Date(start).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 86_400_000);
+  const weekday = ['в воскресенье', 'в понедельник', 'во вторник', 'в среду', 'в четверг', 'в пятницу', 'в субботу'][start.getDay()];
+  const when = days === 0 ? 'сегодня' : days === 1 ? 'завтра' : weekday;
+  const why = days === 0 ? 'Рабочий день ещё не начался' : now.getDay() === 0 || now.getDay() === 6 ? 'Сегодня выходной' : 'Рабочий день закончен';
+  return `${why} — возьму ${names} ${when} в ${hours[0]}:00, в порядке очереди.`;
 }
 
 const median = (values: number[]): number | null => {
@@ -179,7 +213,7 @@ export function renderSpend(s: Spend, prices = config.tokenPrices): string[] {
 }
 
 export function renderDigest(
-  events: JournalEvent[], watch: Watch[], now: number, days: number, merged: Map<number, MergeInfo> = new Map(),
+  events: JournalEvent[], watch: Watch[], now: number, days: number, merged: Map<string, MergeInfo> = new Map(),
   spend: Spend | null = null,
 ): string {
   const since = now - days * 86_400_000;
@@ -193,17 +227,19 @@ export function renderDigest(
   for (const r of recent) byVerdict.set(r.verdict, (byVerdict.get(r.verdict) ?? 0) + 1);
 
   // Реакция автора: от публикации замечаний до следующего запроса ревью по тому же MR.
+  const same = (a: { iid: number; project?: string }, b: { iid: number; project?: string }): boolean => mrKey(a) === mrKey(b);
+  const label = (e: { iid: number; project?: string }): string => mrLabel(e.iid, e.project);
   const authorGaps: { iid: number; author: string; ms: number }[] = [];
   for (const r of recent) {
     if (r.verdict === 'Approve') continue;
     // Повторный прогон по тем же коммитам — не правки автора.
-    const next = reviews.find((n) => n.iid === r.iid && n.requestedAt > r.at);
+    const next = reviews.find((n) => same(n, r) && n.requestedAt > r.at);
     if (next && next.headSha !== r.headSha) authorGaps.push({ iid: r.iid, author: r.author, ms: next.requestedAt - r.at });
   }
   // Ждём автора, только если вердикт требует правок, а MR ещё открыт.
   const noReply = recent.filter(
-    (r) => r.verdict === 'Needs work' && !reviews.some((n) => n.iid === r.iid && n.requestedAt > r.at) &&
-      (merged.get(r.iid)?.state ?? 'opened') === 'opened',
+    (r) => r.verdict === 'Needs work' && !reviews.some((n) => same(n, r) && n.requestedAt > r.at) &&
+      (merged.get(mrKey(r))?.state ?? 'opened') === 'opened',
   );
 
   const approved = resolved.filter((e) => e.how === 'approved');
@@ -232,15 +268,15 @@ export function renderDigest(
   }
   lines.push('', `**Авторы, от замечаний до повторного запроса:** ${stat(authorGaps.map((g) => g.ms))}`);
   if (noReply.length) {
-    lines.push(`Ждут правок автора: ${noReply.map((r) => `!${r.iid} @${r.author} (${formatDuration(now - r.at)})`).join(', ')}.`);
+    lines.push(`Ждут правок автора: ${noReply.map((r) => `${label(r)} @${r.author} (${formatDuration(now - r.at)})`).join(', ')}.`);
   }
   // Путь каждого MR: сколько работал бот, сколько ждали правок, сколько от последних правок до влития.
-  const iids = [...new Set(recent.map((r) => r.iid))];
-  if (iids.length) {
+  const keys = [...new Set(recent.map(mrKey))];
+  if (keys.length) {
     const toMerge: number[] = [];
     const rows: string[] = [];
-    for (const iid of iids) {
-      const all = reviews.filter((r) => r.iid === iid);
+    for (const key of keys) {
+      const all = reviews.filter((r) => mrKey(r) === key);
       const bot = all.reduce((n, r) => n + (r.at - r.requestedAt), 0);
       let fixes = 0;
       let rounds = 0;
@@ -249,7 +285,7 @@ export function renderDigest(
         if (next && r.verdict !== 'Approve' && next.headSha !== r.headSha) { fixes += Math.max(0, next.requestedAt - r.at); rounds += 1; }
       });
       const last = all[all.length - 1];
-      const info = merged.get(iid);
+      const info = merged.get(key);
       let tail = 'статус в GitLab неизвестен';
       if (info?.mergedAt) {
         const ms = Math.max(0, info.mergedAt - last.requestedAt);
@@ -261,21 +297,22 @@ export function renderDigest(
           : 'закрыт без влития';
       }
       rows.push(
-        `- !${iid} @${last.author} — этапов ревью: ${all.length}, бот работал ${formatDuration(bot)} · ` +
+        `- ${label(last)} @${last.author} — этапов ревью: ${all.length}, бот работал ${formatDuration(bot)} · ` +
           `ждал правок: ${rounds ? `${formatDuration(fixes)} (кругов правок: ${rounds})` : 'правок не было'} · ${tail}`,
       );
     }
-    lines.push('', '**По MR:**', ...rows.slice(-15));
+    lines.push('', '**По MR:**', ...rows.slice(-(days > 7 ? 40 : 15)));
+    if (rows.length > (days > 7 ? 40 : 15)) lines.push(`…и ещё ${rows.length - (days > 7 ? 40 : 15)} MR раньше.`);
     if (toMerge.length) lines.push(`От последнего запроса до влития: ${stat(toMerge)}`);
   }
   if (watch.length) {
     lines.push('', '**Ждут твоего Approve сейчас:**');
-    for (const w of watch) lines.push(`- [!${w.iid}](${w.url}) «${w.title}» @${w.author} — ${formatDuration(now - w.pingedAt)}, пингов: ${w.pings}`);
+    for (const w of watch) lines.push(`- [${label(w)}](${w.url}) «${w.title}» @${w.author} — ${formatDuration(now - w.pingedAt)}, пингов: ${w.pings}`);
   }
   if (recent.length) {
     lines.push('', '**Последние ревью:**');
     for (const r of recent.slice(-10).reverse()) {
-      lines.push(`- !${r.iid} @${r.author} — ${r.verdict}, запросил @${r.requester}, бот ответил за ${formatDuration(r.at - r.requestedAt)}`);
+      lines.push(`- ${label(r)} @${r.author} — ${r.verdict}, запросил @${r.requester}, бот ответил за ${formatDuration(r.at - r.requestedAt)}`);
     }
   }
   return lines.join('\n');
@@ -294,26 +331,31 @@ export function renderTimeline(events: JournalEvent[], now: number, days = 7, ma
   const rows: { at: number; text: string }[] = [];
   for (const e of events) {
     if (e.at < since) continue;
+    const mr = mrLabel(e.iid, e.project);
     if (e.type === 'review') {
-      rows.push({ at: e.requestedAt, text: `!${e.iid} — @${e.requester} попросил ревью (автор MR @${e.author})` });
+      rows.push({ at: e.requestedAt, text: `${mr} — @${e.requester} попросил ревью (автор MR @${e.author})` });
       rows.push({
         at: e.at,
-        text: `!${e.iid} — бот закончил ревью по коммиту ${e.headSha.slice(0, 8)}: ${e.verdict}, ${e.counts}; ` +
+        text: `${mr} — бот закончил ревью по коммиту ${e.headSha.slice(0, 8)}: ${e.verdict}, ${e.counts}; ` +
           (e.published ? 'опубликовано в GitLab' : 'в GitLab не опубликовано'),
       });
     } else if (e.type === 'ping') {
-      rows.push({ at: e.at, text: `!${e.iid} — ${e.n === 1 ? 'пинг ревьюеру «готов к Approve»' : `напоминание ревьюеру №${e.n - 1}`}` });
+      rows.push({ at: e.at, text: `${mr} — ${e.n === 1 ? 'пинг ревьюеру «готов к Approve»' : `напоминание ревьюеру №${e.n - 1}`}` });
     } else {
-      rows.push({ at: e.at, text: `!${e.iid} — ${how[e.how] ?? e.how}` });
+      rows.push({ at: e.at, text: `${mr} — ${how[e.how] ?? e.how}` });
     }
   }
   return rows.sort((a, b) => a.at - b.at).slice(-max).map((r) => `${stamp(r.at)} ${r.text}`);
 }
 
-/** «сводка», «сводка 30», «/сводка» → число дней; не команда → null. */
+/** «сводка», «сводка 30», «сводка за месяц», «/сводка» → число дней; не команда → null. */
 export function parseDigest(text: string): number | null {
-  const m = text.trim().toLowerCase().match(/^\/?(?:сводка|статистика|аналитика)(?:\s+(?:за\s+)?(\d{1,3}))?(?![a-zа-яё0-9])/);
-  return m ? Math.max(1, Number(m[1] ?? 7)) : null;
+  const m = text.trim().toLowerCase()
+    .match(/^\/?(?:сводка|статистика|аналитика)(?:\s+(?:за\s+)?(\d{1,3}|месяц|недел[юяи]|день|сутки|сегодня|квартал))?(?![a-zа-яё0-9])/);
+  if (!m) return null;
+  const word = m[1] ?? '7';
+  if (/^\d/.test(word)) return Math.max(1, Number(word));
+  return word === 'месяц' ? 30 : word === 'квартал' ? 90 : word.startsWith('недел') ? 7 : 1;
 }
 
 /** «стоп», «стоп 2259», «принял», «видел», «позже» → iid или 'all'; не команда → null. */

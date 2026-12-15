@@ -42,7 +42,7 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}…` : s
 
 export function buildChatPrompt(input: ChatInput): string {
   const thread = input.thread.slice(-40).map((l) => `@${l.author}: ${clip(l.text, 700)}`).join('\n') || '(сообщение не в треде)';
-  return `Ты — бот @${input.botUsername} в рабочем чате команды фронтенда. Ты делаешь код-ревью merge request'ов проекта ${config.gitlabProject} за ревьюера @${config.reviewerUsername} и публикуешь его в GitLab.
+  return `Ты — бот @${input.botUsername} в рабочем чате команды фронтенда. Ты делаешь код-ревью merge request'ов проектов ${config.projectNames} за ревьюера @${config.reviewerUsername} и публикуешь его в GitLab.
 
 Что ты умеешь: провести ревью MR по ссылке или номеру; после правок автора — ре-ревью (проверяешь изменения с прошлого ревью и закрытие прошлых замечаний); повторный прогон по тем же коммитам публикуется как дополнение, только с новыми находками.
 Чего не умеешь: ставить Approve, мержить, править код, спорить о содержании находок в чате — находки и ответы на них живут в тредах GitLab, спорные вопросы решает @${config.reviewerUsername}. Одновременно идёт одно ревью, остальные ждут в очереди; большой MR занимает несколько минут.

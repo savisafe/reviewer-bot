@@ -1,7 +1,7 @@
 // Публикация ревью в GitLab: треды по находкам и резюме с вердиктом (REVIEW.md, «Ревью MR в GitLab», п. 4–5).
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { config } from './config.ts';
+import { config, withProject } from './config.ts';
 import { indexDiff, type DiffIndex } from './diff.ts';
 import {
   createThread, fetchPriorReview, fetchPublishContext, markReviewed, replyToThread, requestChanges, reviewerState, type ThreadLine,
@@ -14,6 +14,8 @@ export interface Pending {
   postId: string;
   channelId: string;
   iid: number;
+  /** Проект MR; у основного проекта поля нет. */
+  project?: string;
   headSha: string;
   archiveDir: string;
 }
@@ -111,7 +113,7 @@ const located = (f: Finding): string =>
 let publishChain: Promise<unknown> = Promise.resolve();
 
 export function publishReview(p: Pending, except: number[]): Promise<string[]> {
-  const run = publishChain.then(() => publishOne(p, except));
+  const run = publishChain.then(() => withProject(p.project, () => publishOne(p, except)));
   publishChain = run.catch(() => undefined);
   return run;
 }
