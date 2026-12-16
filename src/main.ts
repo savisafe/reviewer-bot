@@ -250,6 +250,8 @@ async function onPost(post: IncomingPost): Promise<void> {
   const reply = (text: string) => mm.post(post.channelId, text, post.rootId).catch((e) => console.error(e.message));
   if (!mrs.length && !foreign && post.addressed && handleOwnerCommand(post, reply)) return;
   if (!mrs.length && !foreign && post.addressed && handleDecision(post, reply)) return;
+  // Вне рабочих часов модель для коллег не вызывается вовсе: номер MR разбирают простые правила.
+  const offHours = post.username !== config.reviewerUsername && !withinWorkHours(new Date());
   // Ссылки нет: человек либо просит ревью по номеру или «поправил», либо просто разговаривает.
   const command = parseDigest(post.message) != null || parseAck(post.message) != null || parseDecision(post.message) != null;
   let answer = '';
@@ -262,7 +264,7 @@ async function onPost(post: IncomingPost): Promise<void> {
     const { bang, plain } = parseMrNumbers(post.message);
     // К ревьюеру-человеку обращаются по сотне поводов: бот вникает, только если рядом есть MR.
     const relevant = post.addressed || inThread.length > 0 || bang.length > 0;
-    if (relevant && config.chatModel !== 'off' && (post.addressed ? mayRun(post.username) : true)) {
+    if (relevant && !offHours && config.chatModel !== 'off' && (post.addressed ? mayRun(post.username) : true)) {
       try {
         const decision = await decide({
           author: post.username, message: post.message, addressed: post.addressed, botUsername: mm.botUsername,
@@ -291,6 +293,7 @@ async function onPost(post: IncomingPost): Promise<void> {
   if (!post.addressed && !viaReviewer) return;
   if (!mrs.length && !foreign) {
     if (!mayRun(post.username)) return;
+    if (offHours) return void reply(offHoursReply('', new Date()));
     if (answer) return void reply(answer);
     // Модель промолчала или выключена — бот всё равно не должен молчать, когда обращаются к нему.
     const now = Date.now();
@@ -310,7 +313,7 @@ async function onPost(post: IncomingPost): Promise<void> {
   const names = fresh.map(labelOf).join(', ');
 
   // Нерабочее время: просьба записывается и выполняется с началом рабочего дня. Ревьюеру бот отвечает всегда.
-  if (post.username !== config.reviewerUsername && !withinWorkHours(new Date())) {
+  if (offHours) {
     const queued = new Set(deferred.flatMap((d) => d.mrs.map(mrKey)));
     const add = fresh.filter((mr) => !queued.has(mrKey(mr)));
     if (add.length) {

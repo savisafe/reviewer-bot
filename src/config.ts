@@ -142,6 +142,12 @@ export const config = {
   })(),
   /** Регулярное выражение ссылки на задачу в трекере; пусто — задачу не требовать. */
   get taskLinkPattern(): string { return current().taskLinkPattern; },
+  /** Часовой пояс рабочих часов и напоминаний («Europe/Moscow»); пусто — пояс машины бота. */
+  workTz: ((): string => {
+    const tz = env('WORK_TZ');
+    if (tz) new Intl.DateTimeFormat('ru-RU', { timeZone: tz }); // опечатка в поясе — ошибка при старте, а не ночью
+    return tz;
+  })(),
   /** Рабочие часы в будни («9-20»): вне их ревью откладывается до начала рабочего дня. off — не откладывать. */
   workHours: ((): [number, number] | null => {
     const raw = env('WORK_HOURS', env('PING_HOURS', '9-20'));

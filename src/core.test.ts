@@ -400,10 +400,10 @@ test('нерабочее время: когда бот возьмёт MR', () =>
   assert.equal(withinWorkHours(at('2026-12-19T12:00:00'), hours), false); // суббота
   assert.equal(withinWorkHours(at('2026-12-19T12:00:00'), null), true);
   assert.equal(nextWorkStart(at('2026-12-18T21:00:00'), hours).getDate(), 21); // пятница вечер → понедельник
-  assert.match(offHoursReply('!5', at('2026-12-15T21:00:00'), hours), /^Рабочий день закончен — возьму !5 завтра в 9:00/);
-  assert.match(offHoursReply('!5', at('2026-12-15T07:00:00'), hours), /^Рабочий день ещё не начался — возьму !5 сегодня в 9:00/);
-  assert.match(offHoursReply('!5', at('2026-12-18T21:00:00'), hours), /^Рабочий день закончен — возьму !5 в понедельник в 9:00/);
-  assert.match(offHoursReply('!5', at('2026-12-19T12:00:00'), hours), /^Сегодня выходной — возьму !5 в понедельник/);
+  assert.match(offHoursReply('!5', at('2026-12-15T21:00:00'), hours), /^Рабочий день закончен, ревью сейчас остановлены\. Возьму !5 завтра в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-15T07:00:00'), hours), /^Рабочий день ещё не начался, ревью сейчас остановлены\. Возьму !5 сегодня в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-18T21:00:00'), hours), /^Рабочий день закончен, ревью сейчас остановлены\. Возьму !5 в понедельник в 9:00/);
+  assert.match(offHoursReply('!5', at('2026-12-19T12:00:00'), hours), /^Сегодня выходной, ревью сейчас остановлены\. Возьму !5 в понедельник/);
   assert.equal(parseDigest('сводка за месяц'), 30);
   assert.equal(parseDigest('сводка за 30 дней'), 30);
   assert.equal(parseDigest('сводка за неделю'), 7);
@@ -433,4 +433,20 @@ test('ревьюер MR: находку ставит и закрывает ко�
     recheckReviewer(prior, said, mr).sort((a, b) => a.index - b.index).map((c) => c.status);
   assert.deepEqual(status(none), ['not_fixed', 'fixed']);
   assert.deepEqual(status({ draft: false, reviewers: ['bob'] }), ['fixed', 'fixed']);
+});
+
+test('рабочие часы считаются в своём поясе, а не по часам машины', () => {
+  const hours: [number, number] = [9, 18];
+  const msk = 'Europe/Moscow';
+  const at = (s: string) => new Date(`${s}+03:00`);
+  assert.equal(withinWorkHours(at('2026-12-16T08:59:00'), hours, msk), false);
+  assert.equal(withinWorkHours(at('2026-12-16T09:00:00'), hours, msk), true);
+  assert.equal(withinWorkHours(at('2026-12-16T17:59:00'), hours, msk), true);
+  assert.equal(withinWorkHours(at('2026-12-16T18:00:00'), hours, msk), false);
+  // В Москве ещё воскресенье, восточнее уже понедельник.
+  assert.equal(withinWorkHours(at('2026-12-20T23:30:00'), hours, msk), false);
+  assert.match(offHoursReply('!5', at('2026-12-16T18:30:00'), hours, msk), /Возьму !5 завтра в 9:00 по Москве/);
+  assert.match(offHoursReply('!5', at('2026-12-17T00:30:00'), hours, msk), /^Рабочий день ещё не начался.*сегодня в 9:00 по Москве/);
+  assert.match(offHoursReply('!5', at('2026-12-18T18:30:00'), hours, msk), /в понедельник в 9:00 по Москве/);
+  assert.match(offHoursReply('', at('2026-12-16T18:30:00'), hours, msk), /Вернусь завтра в 9:00 по Москве/);
 });

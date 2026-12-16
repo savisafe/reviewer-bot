@@ -70,11 +70,16 @@ export function formatDuration(ms: number): string {
   return `${Math.floor(h / 24)} д ${h % 24} ч`;
 }
 
-/** Можно ли сейчас слать напоминание: только в рабочие часы из PING_HOURS, в будни. */
-export function withinPingHours(now: Date, hours = config.pingHours): boolean {
-  const day = now.getDay();
-  if (day === 0 || day === 6) return false;
-  return now.getHours() >= hours[0] && now.getHours() < hours[1];
+/** Тот же момент «на настенных часах» пояса tz: getHours() и getDay() результата — местные для этого пояса. */
+function wallClock(now: Date, tz: string): Date {
+  return tz ? new Date(now.toLocaleString('en-US', { timeZone: tz })) : new Date(now);
+}
+
+/** Будни и часы hours в поясе tz. */
+export function withinPingHours(now: Date, hours = config.pingHours, tz = config.workTz): boolean {
+  const local = wallClock(now, tz);
+  if (local.getDay() === 0 || local.getDay() === 6) return false;
+  return local.getHours() >= hours[0] && local.getHours() < hours[1];
 }
 
 /**
@@ -126,12 +131,12 @@ async function tickOne(w: Watch, keep: Watch[], send: (text: string) => Promise<
   }
 }
 
-/** Идёт ли рабочий день: будни, часы из WORK_HOURS. WORK_HOURS=off — рабочий день всегда. */
-export function withinWorkHours(now: Date, hours = config.workHours): boolean {
-  return !hours || withinPingHours(now, hours);
+/** Идёт ли рабочий день: будни, часы из WORK_HOURS в поясе WORK_TZ. WORK_HOURS=off — рабочий день всегда. */
+export function withinWorkHours(now: Date, hours = config.workHours, tz = config.workTz): boolean {
+  return !hours || withinPingHours(now, hours, tz);
 }
 
-/** Начало ближайшего рабочего дня после now. */
+/** Начало ближайшего рабочего дня после now. Оба времени — «настенные», в поясе рабочих часов. */
 export function nextWorkStart(now: Date, hours: [number, number] = config.workHours ?? [9, 20]): Date {
   const d = new Date(now);
   if (d.getHours() >= hours[0]) d.setDate(d.getDate() + 1);
@@ -140,14 +145,23 @@ export function nextWorkStart(now: Date, hours: [number, number] = config.workHo
   return d;
 }
 
-/** Ответ на просьбу в нерабочее время: «Рабочий день закончен — возьму завтра в 9:00». */
-export function offHoursReply(names: string, now: Date, hours: [number, number] = config.workHours ?? [9, 20]): string {
+/**
+ * Ответ на просьбу в нерабочее время: «Рабочий день закончен, ревью сейчас остановлены. Возьму !5 завтра в 9:00 по Москве».
+ * names пусто — в сообщении не было MR.
+ */
+export function offHoursReply(
+  names: string, at: Date, hours: [number, number] = config.workHours ?? [9, 20], tz = config.workTz,
+): string {
+  const now = wallClock(at, tz);
   const start = nextWorkStart(now, hours);
   const days = Math.round((new Date(start).setHours(0, 0, 0, 0) - new Date(now).setHours(0, 0, 0, 0)) / 86_400_000);
   const weekday = ['в воскресенье', 'в понедельник', 'во вторник', 'в среду', 'в четверг', 'в пятницу', 'в субботу'][start.getDay()];
   const when = days === 0 ? 'сегодня' : days === 1 ? 'завтра' : weekday;
-  const why = days === 0 ? 'Рабочий день ещё не начался' : now.getDay() === 0 || now.getDay() === 6 ? 'Сегодня выходной' : 'Рабочий день закончен';
-  return `${why} — возьму ${names} ${when} в ${hours[0]}:00, в порядке очереди.`;
+  const why = now.getDay() === 0 || now.getDay() === 6 ? 'Сегодня выходной' : days === 0 ? 'Рабочий день ещё не начался' : 'Рабочий день закончен';
+  const zone = tz === 'Europe/Moscow' ? ' по Москве' : tz ? ` (${tz})` : '';
+  const time = `${when} в ${hours[0]}:00${zone}`;
+  return `${why}, ревью сейчас остановлены. ` +
+    (names ? `Возьму ${names} ${time}, писать ещё раз не нужно.` : `Вернусь ${time}. Ссылку на MR можно прислать сейчас — поставлю в очередь.`);
 }
 
 const median = (values: number[]): number | null => {
