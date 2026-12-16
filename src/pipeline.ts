@@ -9,7 +9,7 @@ import { checkoutMr, mrDiff } from './repo.ts';
 import { relationOf } from './batch.ts';
 import { ReviewError, runReview, type Focus, type RelatedMr, type ReviewRun } from './review.ts';
 import {
-  buildRecheck, countLabels, mergeReviews, normalize, renderShadowReport, verdictWith,
+  applyReviewerCheck, buildRecheck, countLabels, isNoReviewer, mergeReviews, normalize, recheckReviewer, renderShadowReport, verdictWith,
   type ModelReview, type Recheck, type Verdict,
 } from './verdict.ts';
 
@@ -116,7 +116,6 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
           `после ретаргета на \`${config.targetBranch}\` дифф может измениться`,
       );
     }
-    if (!info.draft && info.reviewers.length === 0) notes.push('у MR нет ревьюера — по регламенту это находка MAJOR отдельным тредом');
     if (config.noPublishAuthors.includes(info.author)) notes.push(`автор @${info.author} в списке «не публиковать»`);
   }
 
@@ -279,6 +278,14 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
       notes.push(`в ветке ${config.targetBranch} нет файлов правил: ${run.rulesMissing.join(', ')} — ревью без них, результату не доверять`);
     }
 
+    // Ревьюер MR — факт из GitLab: модель его не видит, поэтому и находку, и её закрытие решает код.
+    if (info) {
+      const raised =
+        Boolean(priorReview?.threads.some((t) => !t.closed && isNoReviewer(t))) ||
+        info.discussions.some((d) => d.author !== priorReview?.me && !d.resolved && isNoReviewer(d));
+      review.findings = applyReviewerCheck(review.findings, info, raised);
+      review.threads = recheckReviewer(prior, review.threads ?? [], info);
+    }
     const recheck = buildRecheck(prior, review.threads ?? [], co.headSha);
     const stillOpen = recheck.filter((r) => r.open);
 

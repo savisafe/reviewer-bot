@@ -408,3 +408,29 @@ test('нерабочее время: когда бот возьмёт MR', () =>
   assert.equal(parseDigest('сводка за 30 дней'), 30);
   assert.equal(parseDigest('сводка за неделю'), 7);
 });
+
+import { applyReviewerCheck, isNoReviewer, recheckReviewer, type Finding } from './verdict.ts';
+
+test('ревьюер MR: находку ставит и закрывает код по полям GitLab', () => {
+  const f = (path: string | null, body: string, label: Finding['label'] = 'MINOR'): Finding =>
+    ({ label, needs_confirmation: false, path, line: null, line_side: 'new', body, short: '' });
+  assert.equal(isNoReviewer(f(null, '**MAJOR**: у MR нет ревьюера; по регламенту его назначает автор')), true);
+  assert.equal(isNoReviewer(f(null, '**MAJOR**: MR не в Draft, но ревьюер не назначен')), true);
+  assert.equal(isNoReviewer(f('src/a.ts', '**MAJOR**: у MR нет ревьюера')), false);
+  assert.equal(isNoReviewer(f(null, '**MINOR**: ветка смешивает две задачи, ревьюеру сложно')), false);
+
+  const model = [f(null, '**MAJOR**: у MR нет ревьюера', 'MAJOR'), f('src/a.ts', '**MINOR**: x')];
+  const none = { draft: false, reviewers: [] };
+  assert.equal(applyReviewerCheck(model, { draft: false, reviewers: ['bob'] }, false).length, 1);
+  assert.equal(applyReviewerCheck(model, { draft: true, reviewers: [] }, false).length, 1);
+  assert.equal(applyReviewerCheck(model, none, true).length, 1);
+  assert.deepEqual(applyReviewerCheck([model[1]], none, false).map((x) => x.label), ['MAJOR', 'MINOR']);
+
+  // Модель поверила описанию — код решает по полю Reviewers; чужой индекс не трогается.
+  const prior = [model[0], model[1]];
+  const said = [{ index: 1, status: 'argument_accepted' as const, text: 'в описании указан' }, { index: 2, status: 'fixed' as const, text: 'ок' }];
+  const status = (mr: { draft: boolean; reviewers: string[] }) =>
+    recheckReviewer(prior, said, mr).sort((a, b) => a.index - b.index).map((c) => c.status);
+  assert.deepEqual(status(none), ['not_fixed', 'fixed']);
+  assert.deepEqual(status({ draft: false, reviewers: ['bob'] }), ['fixed', 'fixed']);
+});

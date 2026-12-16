@@ -169,6 +169,44 @@ export function normalize(raw: unknown, index: DiffIndex): ModelReview {
   return { overall: r.overall.trim(), findings, checked: r.checked.filter(Boolean), ...(threads ? { threads } : {}) };
 }
 
+/** Находка «у MR нет ревьюера»: без строки, о назначении ревьюера. */
+export const isNoReviewer = (f: { path: string | null; body: string }): boolean =>
+  !f.path && /(?:нет|без|не назначен\S*|отсутствует)\s+(?:назначенн\S+\s+)?ревьюер|ревьюер\S*\s+(?:в MR\s+)?(?:не назначен|нет(?=[\s,.;:]|$)|отсутствует)/i.test(f.body.split('\n')[0]);
+
+/** Что известно о ревьюерах из GitLab. */
+export interface ReviewerState { draft: boolean; reviewers: string[] }
+
+/**
+ * Наличие ревьюера — поле GitLab, а не суждение: находку ставит код, версия модели отбрасывается.
+ * raised — такой тред в MR уже открыт, второй не нужен.
+ */
+export function applyReviewerCheck(findings: Finding[], mr: ReviewerState, raised: boolean): Finding[] {
+  const rest = findings.filter((f) => !isNoReviewer(f));
+  if (mr.draft || mr.reviewers.length || raised) return rest;
+  const finding: Finding = {
+    label: 'MAJOR', needs_confirmation: false, path: null, line: null, line_side: 'new', anchored: false,
+    body: '**MAJOR**: у MR нет ревьюера. По регламенту его назначает автор, когда MR готов, — без этого вердикт кнопкой не ставится и ревью не учитывается. Назначь ревьюера в GitLab или верни MR в Draft.',
+    short: 'у MR нет ревьюера, хотя он не Draft',
+  };
+  return [...rest, finding].sort((a, b) => LABELS.indexOf(a.label) - LABELS.indexOf(b.label));
+}
+
+/** Ре-ревью: прошлую находку «нет ревьюера» закрывает или оставляет открытой тоже код — по полям GitLab. */
+export function recheckReviewer(
+  prior: { path: string | null; body: string }[], checks: ThreadCheck[], mr: ReviewerState,
+): ThreadCheck[] {
+  const out = checks.filter((c) => !prior[c.index - 1] || !isNoReviewer(prior[c.index - 1]));
+  prior.forEach((t, i) => {
+    if (!isNoReviewer(t)) return;
+    out.push(
+      mr.reviewers.length ? { index: i + 1, status: 'fixed', text: `в GitLab назначен ревьюер: ${mr.reviewers.map((r) => `\`${r}\``).join(', ')}.` }
+      : mr.draft ? { index: i + 1, status: 'fixed', text: 'MR в Draft, ревьюер пока не требуется.' }
+      : { index: i + 1, status: 'not_fixed', text: 'в поле Reviewers в GitLab по-прежнему никого нет; упоминания в описании недостаточно.' },
+    );
+  });
+  return out;
+}
+
 /** Вердикт выводится из меток механически — таблица «Вердикт» из REVIEW.md. */
 export function verdictOf(findings: Pick<Finding, 'label'>[]): Verdict {
   if (findings.some((f) => f.label !== 'NIT')) return 'Needs work';
