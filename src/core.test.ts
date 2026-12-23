@@ -450,3 +450,36 @@ test('рабочие часы считаются в своём поясе, а н
   assert.match(offHoursReply('!5', at('2026-12-18T18:30:00'), hours, msk), /в понедельник в 9:00 по Москве/);
   assert.match(offHoursReply('', at('2026-12-16T18:30:00'), hours, msk), /Вернусь завтра в 9:00 по Москве/);
 });
+
+import { mergedMessage, seedMergeWatch, tickMerged, trackMerge, type MergeWatch } from './merged.ts';
+
+test('влитый MR: сообщение тому, кто просил ревью', async () => {
+  const w: MergeWatch = { iid: 7, url: 'https://gitlab.example.com/group/project/-/merge_requests/7', title: 'fix', requester: 'alice', since: 1000 };
+  const merged = { state: 'merged', mergedAt: 2000, mergedBy: 'bob', mergedByName: 'Боб', targetBranch: 'dev' };
+  assert.match(mergedMessage(w, merged)!, /\[!7\]\(https:.*\) «fix» влит в `dev`\. Кто влил: Боб\./);
+  // Влит до начала слежения, просивший влил сам, MR не влит — писать не о чем.
+  assert.equal(mergedMessage(w, { ...merged, mergedAt: 500 }), null);
+  assert.equal(mergedMessage(w, { ...merged, mergedBy: 'Alice' }), null);
+  assert.equal(mergedMessage(w, { state: 'closed', mergedAt: null }), null);
+
+  const list = trackMerge([w, { ...w, iid: 8 }, { ...w, iid: 9 }, { ...w, iid: 10 }], { ...w, since: 1500 });
+  assert.equal(list.length, 4);
+  const states: Record<number, { state: string; mergedAt: number | null }> = {
+    7: merged, 8: { state: 'opened', mergedAt: null }, 9: { state: 'closed', mergedAt: null },
+  };
+  const sent: string[] = [];
+  const done = await tickMerged(
+    list, async (x, _i, text) => void sent.push(`${x.requester}: ${text}`), 3000,
+    async (x) => states[x.iid] ?? Promise.reject(new Error('GitLab недоступен')),
+  );
+  // Влитый и закрытый сняты, открытый и непроверенный остаются; сообщение одно.
+  assert.deepEqual(done.map((x) => x.iid).sort(), [7, 9]);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /^alice: :tada:/);
+
+  const seeded = seedMergeWatch([
+    { type: 'review', at: 900, iid: 5, title: 't', author: 'a', requester: 'alice', verdict: 'Approve', counts: '', headSha: 'x', requestedAt: 1, tokens: 0, published: true },
+    { type: 'ping', at: 900, iid: 5, n: 1 },
+  ], 1000);
+  assert.deepEqual(seeded.map((x) => [x.iid, x.requester, x.since]), [[5, 'alice', 1000]]);
+});

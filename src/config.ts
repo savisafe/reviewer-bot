@@ -140,6 +140,8 @@ export const config = {
     const m = env('PING_HOURS', '9-20').match(/^(\d{1,2})\s*-\s*(\d{1,2})$/);
     return m ? [Number(m[1]), Number(m[2])] : [9, 20];
   })(),
+  /** Писать в личку тому, кто просил ревью, когда MR влит. MERGE_DM=off — выключить. */
+  mergeDm: env('MERGE_DM', 'on').toLowerCase() !== 'off',
   /** Регулярное выражение ссылки на задачу в трекере; пусто — задачу не требовать. */
   get taskLinkPattern(): string { return current().taskLinkPattern; },
   /** Часовой пояс рабочих часов и напоминаний («Europe/Moscow»); пусто — пояс машины бота. */

@@ -371,15 +371,24 @@ export async function fetchApproval(iid: number, username: string): Promise<{ st
   return { state: mr.state, headSha: mr.sha, approved };
 }
 
-/** Состояние MR и момент влития (мс) — для сводки. */
+/** Состояние MR, момент влития (мс) и кто влил — для сводки и сообщения тому, кто просил ревью. */
 export async function fetchMerged(iid: number): Promise<MergeInfo> {
   const mr = await api<any>(`/merge_requests/${iid}`);
-  return { state: mr.state, mergedAt: mr.merged_at ? Date.parse(mr.merged_at) : null };
+  return {
+    state: mr.state, mergedAt: mr.merged_at ? Date.parse(mr.merged_at) : null,
+    mergedBy: mr.merged_by?.username ?? mr.merge_user?.username ?? '',
+    mergedByName: mr.merged_by?.name ?? mr.merge_user?.name ?? '',
+    targetBranch: mr.target_branch ?? '',
+  };
 }
 
 export interface MergeInfo {
   state: string;
   mergedAt: number | null;
+  /** Логин GitLab того, кто влил; пусто — неизвестно. */
+  mergedBy?: string;
+  mergedByName?: string;
+  targetBranch?: string;
 }
 
 /** Есть ли в тексте ссылка на задачу в трекере (по умолчанию Kaiten). */

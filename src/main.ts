@@ -9,6 +9,7 @@ import {
   withinWorkHours, type JournalEvent, type Watch,
 } from './followup.ts';
 import { Mattermost, type IncomingPost } from './mattermost.ts';
+import { loadMergeWatch, saveMergeWatch, seedMergeWatch, tickMerged, trackMerge, type MergeWatch } from './merged.ts';
 import { planBatch, type BatchGroup } from './batch.ts';
 import type { MrRef } from './gitlab.ts';
 import { formatTokens, Refusal, reviewMr, type ReviewResult, type Sibling } from './pipeline.ts';
@@ -67,6 +68,26 @@ setInterval(() => {
     .catch((e) => console.error('напоминания:', e.message))
     .finally(() => { ticking = false; });
 }, 60_000);
+
+// MR, по которым было ревью: когда такой MR влит, просивший ревью получает сообщение в личку.
+let mergeWatch: MergeWatch[] = (await loadMergeWatch()) ?? seedMergeWatch(await readJournal(), Date.now());
+let merging = false;
+const checkMerged = (): void => {
+  if (merging || !mergeWatch.length || !config.gitlabToken) return;
+  merging = true;
+  tickMerged([...mergeWatch], (w, _info, text) => mm.dm(w.requester, text))
+    .then(async (done) => {
+      if (!done.length) return;
+      mergeWatch = mergeWatch.filter((w) => !done.includes(w));
+      await saveMergeWatch(mergeWatch);
+    })
+    .catch((e) => console.error('влитые MR:', e.message))
+    .finally(() => { merging = false; });
+};
+if (config.mergeDm) {
+  await saveMergeWatch(mergeWatch).catch(logError('список слежения за влитием'));
+  setInterval(checkMerged, 5 * 60_000);
+}
 
 /** Просьбы о ревью, пришедшие в нерабочее время: ждут начала рабочего дня. */
 interface Deferred { post: IncomingPost; mrs: MrRef[] }
@@ -450,6 +471,10 @@ async function handle(
       verdict: r.verdict, counts: r.counts, headSha: r.headSha, requestedAt: post.createdAt,
       tokens: r.tokens?.total ?? 0, published: !failure,
     }).catch((e) => console.error('журнал:', e.message));
+    if (config.mergeDm) {
+      mergeWatch = trackMerge(mergeWatch, { iid, project, url, title: r.info?.title ?? '', requester: post.username, since: now });
+      await saveMergeWatch(mergeWatch).catch(logError('список слежения за влитием'));
+    }
     // Новое ревью по MR отменяет прежнее ожидание Approve: голова или вердикт могли смениться.
     const key = mrKey({ iid, project });
     if (watch.some((w) => mrKey(w) === key)) {
