@@ -33,6 +33,31 @@ export interface Watch {
   pingedAt: number;
   lastPingAt: number;
   pings: number;
+  /** Сколько NIT осталось открыто (вердикт Approve with comments). Нет поля или 0 — замечаний нет. */
+  nits?: number;
+}
+
+/**
+ * Первый пинг ревьюеру: MR чистый либо в нём остались только NIT. В обоих случаях Approve ставит человек,
+ * а при NIT он же решает, править их или нет.
+ */
+export function readyMessage(p: {
+  name: string; iid: number; url: string; title?: string; author?: string; requester: string;
+  headSha: string; approve: string; nits: string[]; repeatMin: number;
+}): string {
+  const mr = `[${p.name}](${p.url})${p.title ? ` «${p.title}»` : ''}${p.author ? ` (автор @${p.author})` : ''}`;
+  const tail = [
+    `Запросил @${p.requester} · голова \`${p.headSha.slice(0, 8)}\``,
+    `${p.nits.length ? 'Если NIT можно не править — поставить' : 'Поставить'}: \`${p.approve}\``,
+    ...(p.nits.length ? ['Если править — напиши автору: после новых коммитов напоминания сниму сам.'] : []),
+    `Буду напоминать каждые ${p.repeatMin} мин, пока не поставишь Approve. Не напоминать: «стоп ${p.iid}».`,
+  ];
+  if (!p.nits.length) return [`:white_check_mark: ${mr} готов к Approve — замечаний нет.`, ...tail].join('\n');
+  return [
+    `:eyes: ${mr} — **Approve with comments**: серьёзных замечаний нет, открытых NIT: ${p.nits.length}.`,
+    ...p.nits,
+    ...tail,
+  ].join('\n');
 }
 
 const journalFile = () => path.join(config.dataDir, 'journal.jsonl');
@@ -123,7 +148,7 @@ async function tickOne(w: Watch, keep: Watch[], send: (text: string) => Promise<
       w.lastPingAt = now;
       await record({ type: 'ping', at: now, iid: w.iid, n: w.pings });
       await send(
-        `:bell: Напоминание ${w.pings - 1}: [${name}](${w.url}) «${w.title}» (автор @${w.author}) ждёт Approve уже ${formatDuration(now - w.pingedAt)}.\n` +
+        `:bell: Напоминание ${w.pings - 1}: [${name}](${w.url}) «${w.title}» (автор @${w.author}) ждёт Approve уже ${formatDuration(now - w.pingedAt)}${w.nits ? `, открытых NIT: ${w.nits}` : ''}.\n` +
           `Поставить: \`${approve}\` · не напоминать: «стоп ${w.iid}»`,
       );
     }

@@ -5,7 +5,7 @@ import { config, mrKey, mrLabel, projectField, withProject } from './config.ts';
 import { fetchMerged, hasTaskLink, mrRef, parseMrNumbers, parseMrUrls, pickMrs, projectOf, type MergeInfo } from './gitlab.ts';
 import { decide } from './chat.ts';
 import {
-  formatDuration, loadSpend, loadWatch, offHoursReply, parseAck, parseDigest, readJournal, record, renderDigest, renderTimeline, saveWatch, tick,
+  formatDuration, loadSpend, loadWatch, offHoursReply, parseAck, parseDigest, readJournal, readyMessage, record, renderDigest, renderTimeline, saveWatch, tick,
   withinWorkHours, type JournalEvent, type Watch,
 } from './followup.ts';
 import { Mattermost, type IncomingPost } from './mattermost.ts';
@@ -519,18 +519,23 @@ async function handle(
       console.error(`${name}: личка @${post.username}: ${(e as Error).message}`);
       dmNote = 'В личку отправить не удалось — смотри ревью в GitLab.';
     }
-    // MR дошёл до Approve — пинг ревьюеру в личку: кнопку ставит только человек.
-    if (r.verdict === 'Approve') {
+    // MR чистый или в нём остались только NIT — пинг ревьюеру в личку: кнопку ставит только человек,
+    // и при NIT он же решает, править их или нет. Без этого пинга MR с NIT висел бы незамеченным.
+    if (r.verdict !== 'Needs work') {
+      const nits = [...r.review.findings, ...r.recheck.filter((x) => x.open)].map((f) => {
+        const where = f.path ? ` — \`${f.path}${f.line != null ? `:${f.line}` : ''}\`` : '';
+        return `- ${f.short.trim().replace(/\s+/g, ' ').slice(0, 160)}${where}`;
+      });
       await mm.dm(
         config.reviewerUsername,
-        `:white_check_mark: [${name}](${url})${r.info ? ` «${r.info.title}» (автор @${r.info.author})` : ''} готов к Approve — замечаний нет.\n` +
-          `Запросил @${post.username} · голова \`${r.headSha.slice(0, 8)}\`\n` +
-          `Поставить: \`${approve(r.headSha)}\`\n` +
-          `Буду напоминать каждые ${Math.round(config.pingRepeatMs / 60_000)} мин, пока не поставишь Approve. Не напоминать: «стоп ${iid}».`,
+        readyMessage({
+          name, iid, url, title: r.info?.title, author: r.info?.author, requester: post.username,
+          headSha: r.headSha, approve: approve(r.headSha), nits, repeatMin: Math.round(config.pingRepeatMs / 60_000),
+        }),
       ).catch((e) => console.error(`${name}: пинг ревьюеру: ${e.message}`));
       watch = [...watch, {
         iid, project, url, title: r.info?.title ?? '', author, requester: post.username, headSha: r.headSha,
-        pingedAt: now, lastPingAt: now, pings: 1,
+        pingedAt: now, lastPingAt: now, pings: 1, ...(nits.length ? { nits: nits.length } : {}),
       }];
       await saveWatch(watch);
       await record({ type: 'ping', at: now, iid, n: 1 }).catch(() => {});

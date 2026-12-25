@@ -483,3 +483,23 @@ test('влитый MR: сообщение тому, кто просил ревь
   ], 1000);
   assert.deepEqual(seeded.map((x) => [x.iid, x.requester, x.since]), [[5, 'alice', 1000]]);
 });
+
+import { readyMessage } from './followup.ts';
+
+test('пинг ревьюеру: чистый MR и MR с одними NIT', () => {
+  const base = {
+    name: '!7', iid: 7, url: 'https://gitlab.example/mr/7', title: 'Фикс', author: 'bob', requester: 'alice',
+    headSha: '0123456789abcdef', approve: 'glab mr approve 7 --sha 0123456789abcdef', repeatMin: 15,
+  };
+  const clean = readyMessage({ ...base, nits: [] });
+  assert.match(clean.split('\n')[0], /^:white_check_mark: \[!7\]\(.+\) «Фикс» \(автор @bob\) готов к Approve — замечаний нет\.$/);
+  assert.match(clean, /\nПоставить: `glab mr approve 7 --sha 0123456789abcdef`\n/);
+  assert.doesNotMatch(clean, /NIT/);
+
+  const nits = readyMessage({ ...base, nits: ['- опечатка — `a.ts:3`', '- лишний импорт'] }).split('\n');
+  assert.match(nits[0], /\*\*Approve with comments\*\*: серьёзных замечаний нет, открытых NIT: 2\.$/);
+  assert.deepEqual(nits.slice(1, 3), ['- опечатка — `a.ts:3`', '- лишний импорт']);
+  assert.equal(nits[3], 'Запросил @alice · голова `01234567`');
+  assert.match(nits[4], /^Если NIT можно не править — поставить: `glab mr approve 7/);
+  assert.match(nits.at(-1)!, /«стоп 7»\.$/);
+});

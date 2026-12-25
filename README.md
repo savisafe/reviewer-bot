@@ -112,6 +112,10 @@ npm start
 Вердикт: есть `BLOCKING`, `MAJOR` или `MINOR` — `Needs work`; только `NIT` — `Approve with
 comments`; находок нет — `Approve`.
 
+При `Approve` и `Approve with comments` бот пишет ревьюеру в личку и напоминает, пока тот не поставит
+Approve. При `Approve with comments` в сообщении перечислены открытые `NIT`: править их или нет,
+решает ревьюер. При `Needs work` такого пинга нет: правки за автором.
+
 ## Несколько проектов
 
 `GITLAB_PROJECT` принимает список через запятую: `group/app,group/api`. Первый проект — основной:
