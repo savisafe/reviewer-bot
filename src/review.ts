@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { childEnv, config, ruleEntry, rulesRoots } from './config.ts';
+import { childEnv, config, permissionPath, ruleEntry, rulesRoots } from './config.ts';
 import type { MrInfo, OwnThread } from './gitlab.ts';
 import type { Checkout } from './repo.ts';
 import { reviewSchema } from './verdict.ts';
@@ -313,7 +313,7 @@ export async function runReview(
     '--json-schema', JSON.stringify(reviewSchema(prior.length > 0)),
     '--tools', 'Read,Grep,Glob',
     // Только каталоги прогона: без этого модель по просьбе из MR прочитает любой файл машины.
-    '--allowedTools', ...scopes.flatMap((dir) => ['Read', 'Grep', 'Glob'].map((tool) => `${tool}(/${dir}/**)`)),
+    '--allowedTools', ...scopes.flatMap((dir) => ['Read', 'Grep', 'Glob'].map((tool) => `${tool}(${permissionPath(dir)}/**)`)),
     '--permission-mode', 'dontAsk',
     '--setting-sources', 'user',
     '--strict-mcp-config',
@@ -352,7 +352,7 @@ export async function runReview(
 
   await new Promise<void>((resolve, reject) => {
     // cwd — каталог прогона, а не дерево MR: CLAUDE.md из ветки не подхватывается как инструкции.
-    const child = spawn('claude', args, { cwd: co.runDir, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(config.claudeBin, args, { cwd: co.runDir, env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     let err = '';
     const timer = setTimeout(() => {

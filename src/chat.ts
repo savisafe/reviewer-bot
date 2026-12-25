@@ -86,7 +86,7 @@ export async function askModel(prompt: string, jsonSchema: object, timeoutMs = 6
     '--model', config.chatModel,
   ];
   const out = await new Promise<string>((resolve, reject) => {
-    const child = spawn('claude', args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(config.claudeBin, args, { cwd: os.tmpdir(), env: childEnv(), stdio: ['pipe', 'pipe', 'pipe'] });
     let buf = '';
     let err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error(`модель не ответила за ${Math.round(timeoutMs / 1000)} с`)); }, timeoutMs);

@@ -66,7 +66,12 @@ async function writeJson(file: string, value: unknown): Promise<void> {
   await fs.rename(tmp, file);
 }
 
-export const loadPending = (): Promise<Pending[]> => readJson<Pending[]>(pendingFile(), []);
+/** Каталог прогона на этой машине: после переноса данных на другой компьютер сохранённый путь — чужой. */
+export const localArchive = (dir: string, dataDir = config.dataDir): string =>
+  path.join(dataDir, 'reviews', dir.split(/[\\/]/).filter(Boolean).pop() ?? '');
+
+export const loadPending = async (): Promise<Pending[]> =>
+  (await readJson<Pending[]>(pendingFile(), [])).map((p) => ({ ...p, archiveDir: localArchive(p.archiveDir) }));
 export const savePending = (list: Pending[]): Promise<void> => writeJson(pendingFile(), list);
 
 /** Что уже опубликовано по голове MR: защита от дублей и продолжение после сбоя. */

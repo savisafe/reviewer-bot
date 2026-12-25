@@ -108,6 +108,8 @@ export const config = {
   reviewEffort: env('REVIEW_EFFORT'),
   /** Модель для разбора реплик в чате; CHAT_MODEL=off — отвечать по простым правилам, без модели. */
   chatModel: env('CHAT_MODEL', 'claude-haiku-5-5'),
+  /** Как запускать Claude Code: имя в PATH либо полный путь (на Windows — к claude.exe). */
+  claudeBin: env('CLAUDE_BIN') || 'claude',
   /** Сколько независимых проходов делать по одному MR; находки объединяются. */
   reviewPasses: Math.max(1, Number(env('REVIEW_PASSES', '2')) || 1),
   reviewTimeoutMs: Math.max(1, Number(env('REVIEW_TIMEOUT_MIN', '20')) || 20) * 60_000,
@@ -178,6 +180,17 @@ export const rulesRoots = (): string[] => [...new Set(config.rulesFiles.map((ent
   const dot = parts.findIndex((p, i) => i < parts.length - 1 && p.startsWith('.'));
   return dot >= 0 ? parts.slice(0, dot + 1).join('/') : parts.join('/');
 }).filter(Boolean))];
+
+/**
+ * Каталог в записи правила доступа Claude Code: «//абсолютный/путь» — путь от корня диска. Windows-путь
+ * Claude Code сначала приводит к POSIX-виду, поэтому «C:\\bot\\data» записывается как «//c/bot/data».
+ */
+export function permissionPath(dir: string, platform: string = process.platform): string {
+  if (platform !== 'win32') return `/${dir}`;
+  const drive = dir.match(/^([A-Za-z]):[\\/]*(.*)$/);
+  const rest = (drive ? drive[2] : dir).replace(/\\/g, '/').replace(/^\/+/, '');
+  return drive ? `//${drive[1].toLowerCase()}/${rest}` : `//${rest}`;
+}
 
 /** Окружение для дочернего claude: без токенов бота — модели они не нужны, а прочитать их она не должна. */
 export function childEnv(): NodeJS.ProcessEnv {

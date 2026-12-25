@@ -503,3 +503,18 @@ test('пинг ревьюеру: чистый MR и MR с одними NIT', () 
   assert.match(nits[4], /^Если NIT можно не править — поставить: `glab mr approve 7/);
   assert.match(nits.at(-1)!, /«стоп 7»\.$/);
 });
+
+import path from 'node:path';
+import { permissionPath } from './config.ts';
+import { localArchive } from './publish.ts';
+
+test('Windows: путь в правиле доступа и каталог прогона после переноса данных', () => {
+  assert.equal(permissionPath('/Users/bot/data/runs/7', 'darwin'), '//Users/bot/data/runs/7');
+  assert.equal(permissionPath('C:\\bot\\data\\runs\\7', 'win32'), '//c/bot/data/runs/7');
+  assert.equal(permissionPath('d:/bot/data', 'win32'), '//d/bot/data');
+
+  // Путь, сохранённый на другой машине, привязывается к здешнему каталогу данных по имени прогона.
+  const here = path.join('data', 'reviews', '7-0123abcd-x1');
+  assert.equal(localArchive('/Users/bot/review-agent/data/reviews/7-0123abcd-x1', 'data'), here);
+  assert.equal(localArchive('C:\\bot\\data\\reviews\\7-0123abcd-x1', 'data'), here);
+});

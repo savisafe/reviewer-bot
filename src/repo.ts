@@ -26,7 +26,9 @@ async function ensureRepo(): Promise<string> {
   if (await exists(path.join(dir, '.git'))) return dir;
   await fs.mkdir(config.dataDir, { recursive: true });
   let url = `https://${config.gitlabHost}/${config.gitlabProject}.git`;
-  const args = ['clone', '--no-checkout'];
+  // core.longpaths и core.autocrlf нужны на Windows: глубокие пути в worktree длиннее 260 символов,
+  // а подмена переводов строк показала бы модели не тот текст, что лежит в репозитории.
+  const args = ['clone', '--no-checkout', '-c', 'core.longpaths=true', '-c', 'core.autocrlf=false'];
   if (config.repoReference && (await exists(config.repoReference))) {
     url = (await git(config.repoReference, ['remote', 'get-url', 'origin'])).trim();
     // --dissociate: объекты копируются, клон не зависит от исходного каталога
@@ -34,6 +36,23 @@ async function ensureRepo(): Promise<string> {
   }
   await run('git', [...args, url, dir], { env: GIT_ENV });
   return dir;
+}
+
+/**
+ * Выгружает файлы и каталоги из коммита в каталог на диске. Делает это сам git, без tar:
+ * на Windows tar из PATH читает архив не из stdin, а с ленточного устройства.
+ */
+export async function exportFiles(repo: string, ref: string, roots: string[], outDir: string): Promise<void> {
+  if (!roots.length) return;
+  const listed = await git(repo, ['ls-tree', '-r', '-z', '--name-only', ref, '--', ...roots]);
+  for (const file of listed.split('\0').filter(Boolean)) {
+    const { stdout } = await run('git', ['show', `${ref}:${file}`], {
+      cwd: repo, env: GIT_ENV, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024,
+    });
+    const out = path.join(outDir, ...file.split('/'));
+    await fs.mkdir(path.dirname(out), { recursive: true });
+    await fs.writeFile(out, stdout);
+  }
 }
 
 export interface Checkout {
@@ -108,15 +127,7 @@ export async function checkoutMr(
   for (const root of rulesRoots()) {
     if (await git(dir, ['cat-file', '-e', `origin/${target}:${root}`]).then(() => true, () => false)) roots.push(root);
   }
-  if (roots.length) {
-    const { stdout: tar } = await run('git', ['archive', `origin/${target}`, ...roots], {
-      cwd: dir, env: GIT_ENV, encoding: 'buffer', maxBuffer: 64 * 1024 * 1024,
-    });
-    await new Promise<void>((resolve, reject) => {
-      const child = execFile('tar', ['-x', '-C', rulesDir], (err) => (err ? reject(err) : resolve()));
-      child.stdin!.end(tar);
-    });
-  }
+  await exportFiles(dir, `origin/${target}`, roots, rulesDir);
   // Правила с машины бота — поверх: так ревьюится проект, в котором своего регламента ещё нет.
   if (config.rulesLocal) await fs.cp(config.rulesLocal, rulesDir, { recursive: true });
 
