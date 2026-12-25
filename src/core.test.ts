@@ -518,3 +518,52 @@ test('Windows: путь в правиле доступа и каталог пр�
   assert.equal(localArchive('/Users/bot/review-agent/data/reviews/7-0123abcd-x1', 'data'), here);
   assert.equal(localArchive('C:\\bot\\data\\reviews\\7-0123abcd-x1', 'data'), here);
 });
+
+import { Mattermost, answeredAfter, type IncomingPost } from './mattermost.ts';
+
+test('правка сообщения: упоминание, добавленное правкой, запускает обработку один раз', async () => {
+  const thread = [{ id: 'p1', author: 'alice' }, { id: 'b1', author: 'bot' }, { id: 'p2', author: 'alice' }];
+  assert.equal(answeredAfter(thread, 'p1', 'bot'), true);
+  assert.equal(answeredAfter(thread, 'p2', 'bot'), false);
+  assert.equal(answeredAfter(thread, 'нет такого', 'bot'), true);
+
+  const mm = new Mattermost();
+  mm.botId = 'bot-id';
+  mm.botUsername = 'bot';
+  let threadNow: { id: string; author: string; text: string }[] = [];
+  mm.usernameOf = async () => 'alice';
+  mm.thread = async () => threadNow;
+  mm.api = (async (_m: string, pathname: string) => (pathname.startsWith('/channels/') ? { type: 'O' } : {})) as typeof mm.api;
+  const got: IncomingPost[] = [];
+  const feed = (event: string, post: Record<string, unknown>, data: Record<string, unknown> = {}) =>
+    (mm as any).handle(JSON.stringify({ event, data: { post: JSON.stringify({ user_id: 'u1', channel_id: 'c1', create_at: 1000, ...post }), ...data } }), (p: IncomingPost) => got.push(p));
+
+  // Написал без упоминания, потом дописал его правкой.
+  await feed('posted', { id: 'p1', message: 'гляньте https://x/-/merge_requests/1' }, { channel_type: 'O', mentions: '[]' });
+  assert.equal(got.at(-1)!.addressed, false);
+  threadNow = [{ id: 'p1', author: 'alice', text: '' }];
+  await feed('post_edited', { id: 'p1', message: '@bot гляньте https://x/-/merge_requests/1', edit_at: 5000 });
+  assert.equal(got.length, 2);
+  assert.deepEqual([got[1].addressed, got[1].direct, got[1].createdAt, got[1].rootId], [true, false, 5000, 'p1']);
+  // Вторая правка того же сообщения уже ничего не запускает.
+  await feed('post_edited', { id: 'p1', message: '@bot гляньте, пожалуйста https://x/-/merge_requests/1', edit_at: 6000 });
+  assert.equal(got.length, 2);
+
+  // Сообщение с упоминанием уже обработано как новое — его правка не повторяет ревью.
+  await feed('posted', { id: 'p2', message: '@bot !2' }, { channel_type: 'O', mentions: '["bot-id"]' });
+  await feed('post_edited', { id: 'p2', message: '@bot !2 срочно', edit_at: 7000 });
+  assert.equal(got.length, 3);
+
+  // После перезапуска памяти нет: спасает ответ бота в треде.
+  threadNow = [{ id: 'p3', author: 'alice', text: '' }, { id: 'b3', author: 'bot', text: '' }];
+  await feed('post_edited', { id: 'p3', message: '@bot !3', edit_at: 8000 });
+  assert.equal(got.length, 3);
+
+  // Без упоминания, без edit_at (закрепление), удалённое и собственное — мимо.
+  threadNow = [];
+  await feed('post_edited', { id: 'p4', message: 'просто текст', edit_at: 9000 });
+  await feed('post_edited', { id: 'p5', message: '@bot !5' });
+  await feed('post_edited', { id: 'p6', message: '@bot !6', edit_at: 9000, delete_at: 9500 });
+  await feed('post_edited', { id: 'p7', message: '@bot !7', edit_at: 9000, user_id: 'bot-id' });
+  assert.equal(got.length, 3);
+});

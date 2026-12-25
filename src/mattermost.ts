@@ -30,11 +30,23 @@ export function mentionsUser(message: string, username: string): boolean {
   return false;
 }
 
+/**
+ * Ответил ли бот в треде после этого сообщения — значит, просьбу из него он уже обработал.
+ * Сообщения в треде не нашлось — тоже «да»: лучше пропустить правку, чем запустить ревью дважды.
+ */
+export function answeredAfter(thread: { id: string; author: string }[], postId: string, bot: string): boolean {
+  const at = thread.findIndex((p) => p.id === postId);
+  return thread.slice(at + 1).some((p) => p.author === bot);
+}
+
 export class Mattermost {
   botId = '';
   botUsername = '';
   private seq = 1;
   private usernames = new Map<string, string>();
+  private channelTypes = new Map<string, string>();
+  /** Сообщения, уже отданные боту как обращение: их правка второй раз не обрабатывается. */
+  private taken = new Set<string>();
 
   async api<T = any>(method: string, pathname: string, body?: unknown): Promise<T> {
     const res = await fetch(`${config.mattermostUrl}/api/v4${pathname}`, {
@@ -104,7 +116,7 @@ export class Mattermost {
     await this.api('DELETE', `/users/${this.botId}/posts/${postId}/reactions/${emoji}`).catch(() => {});
   }
 
-  /** Слушает новые посты; при обрыве переподключается. */
+  /** Слушает новые посты и правки постов; при обрыве переподключается. */
   listen(onPost: (post: IncomingPost) => void): void {
     const connect = () => {
       const ws = new WebSocket(`${config.mattermostUrl.replace(/^http/, 'ws')}/api/v4/websocket`);
@@ -128,22 +140,62 @@ export class Mattermost {
 
   private async handle(raw: string, onPost: (post: IncomingPost) => void): Promise<void> {
     const msg = JSON.parse(raw);
-    if (msg.event !== 'posted') return;
+    if (msg.event !== 'posted' && msg.event !== 'post_edited') return;
     const post = JSON.parse(msg.data.post);
     if (post.user_id === this.botId || post.type) return; // свои и системные посты
-    let mentions: string[] = [];
-    try { mentions = JSON.parse(msg.data.mentions ?? '[]'); } catch { /* нет упоминаний */ }
-    onPost({
+    const message: string = post.message ?? '';
+    const mentionsReviewer = mentionsUser(message, config.reviewerUsername);
+    const incoming = {
       id: post.id,
       rootId: post.root_id || post.id,
       channelId: post.channel_id,
       userId: post.user_id,
-      username: await this.usernameOf(post.user_id),
-      message: post.message ?? '',
-      addressed: msg.data.channel_type === 'D' || mentions.includes(this.botId),
-      direct: msg.data.channel_type === 'D',
-      createdAt: Number(post.create_at) || Date.now(),
-      mentionsReviewer: mentionsUser(post.message ?? '', config.reviewerUsername),
+      message,
+      mentionsReviewer,
+    };
+
+    if (msg.event === 'posted') {
+      let mentions: string[] = [];
+      try { mentions = JSON.parse(msg.data.mentions ?? '[]'); } catch { /* нет упоминаний */ }
+      const direct = msg.data.channel_type === 'D';
+      const addressed = direct || mentions.includes(this.botId);
+      if (addressed || mentionsReviewer) this.take(post.id);
+      onPost({
+        ...incoming, username: await this.usernameOf(post.user_id), addressed, direct,
+        createdAt: Number(post.create_at) || Date.now(),
+      });
+      return;
+    }
+
+    // Правка сообщения. Упоминание, добавленное правкой, Mattermost в списке упомянутых не присылает,
+    // поэтому оно ищется в тексте. edit_at пуст у служебных обновлений поста (закрепление и подобное).
+    if (!Number(post.edit_at) || Number(post.delete_at) || this.taken.has(post.id)) return;
+    const mentioned = mentionsUser(message, this.botUsername);
+    const direct = (msg.data.channel_type ?? (await this.channelType(post.channel_id))) === 'D';
+    if (!mentioned && !direct && !mentionsReviewer) return;
+    if (answeredAfter(await this.thread(incoming.rootId), post.id, this.botUsername)) return;
+    this.take(post.id);
+    const username = await this.usernameOf(post.user_id);
+    console.log(`Mattermost: правка сообщения @${username} принята как новое обращение`);
+    onPost({
+      ...incoming, username, addressed: direct || mentioned, direct,
+      // Просьба появилась в момент правки — от него и считается время ответа бота.
+      createdAt: Number(post.edit_at),
     });
+  }
+
+  private take(postId: string): void {
+    this.taken.add(postId);
+    // Набор не растёт бесконечно: самые старые записи выбрасываются.
+    if (this.taken.size > 5000) this.taken.delete(this.taken.values().next().value!);
+  }
+
+  private async channelType(channelId: string): Promise<string> {
+    let type = this.channelTypes.get(channelId);
+    if (!type) {
+      type = (await this.api('GET', `/channels/${channelId}`)).type as string;
+      this.channelTypes.set(channelId, type);
+    }
+    return type;
   }
 }
