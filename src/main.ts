@@ -1,4 +1,4 @@
-// Пилот: ревью сразу публикуется в GitLab, итог — в треде под запросом, полный текст — автору MR в личку.
+// Пилот: ревью сразу публикуется в GitLab, итог — в треде под запросом. В личку само ревью не дублируется.
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config, mrKey, mrLabel, projectField, withProject } from './config.ts';
@@ -353,7 +353,7 @@ async function onPost(post: IncomingPost): Promise<void> {
   void reply(
     `Взял ${names} в работу${fresh.length > 1 ? ' — пойдут по очереди' : ''}. ` +
       (config.gitlabToken
-        ? 'Ревью опубликую в GitLab и пришлю тебе в личку, итог напишу здесь.'
+        ? 'Ревью опубликую в GitLab, итог напишу здесь.'
         : `Публиковать в GitLab нечем (нет токена) — ревью пришлю @${config.reviewerUsername} в личку.`) +
       (skipped.length ? ` ${skipped.join(', ')} уже в работе.` : '') +
       (foreign ? ` Ссылки на другие проекты пропустил: умею только ${config.projectNames}.` : ''),
@@ -500,25 +500,7 @@ async function handle(
       return r;
     }
 
-    // В личку тому, кто попросил, — сухой итог: что за MR, вердикт, счётчики, токены и по строке на находку.
-    // Подробности лежат в тредах GitLab, сюда они не дублируются.
-    let dmNote = 'Короткий итог — у тебя в личке.';
-    const todo = r.review.findings.map((f) => {
-      const where = f.path ? ` — \`${f.path}${f.line != null ? `:${f.line}` : ''}\`` : '';
-      return `- **${f.label}** ${f.short.trim().replace(/\s+/g, ' ').slice(0, 160)}${where}`;
-    });
-    const brief = [
-      `[${name}](${url})${r.info ? ` «${r.info.title}» · автор @${r.info.author}` : ''}`,
-      summary,
-      `Токены: ${(r.tokens?.total ?? 0).toLocaleString('ru-RU')}`,
-      ...(todo.length ? ['Что поправить:', ...todo, 'Подробности — в тредах GitLab.'] : []),
-    ].join('\n');
-    try {
-      await mm.dm(post.username, brief);
-    } catch (e) {
-      console.error(`${name}: личка @${post.username}: ${(e as Error).message}`);
-      dmNote = 'В личку отправить не удалось — смотри ревью в GitLab.';
-    }
+    // Тому, кто попросил, в личку ничего не уходит: вердикт — в треде под запросом, находки — в тредах GitLab.
     // MR чистый или в нём остались только NIT — пинг ревьюеру в личку: кнопку ставит только человек,
     // и при NIT он же решает, править их или нет. Без этого пинга MR с NIT висел бы незамеченным.
     if (r.verdict !== 'Needs work') {
@@ -540,7 +522,7 @@ async function handle(
       await saveWatch(watch);
       await record({ type: 'ping', at: now, iid, n: 1 }).catch(() => {});
     }
-    await reply([`@${post.username}, отправил ревью [${name}](${url}) в GitLab.`, summary, ...published, dmNote].join('\n'));
+    await reply([`@${post.username}, отправил ревью [${name}](${url}) в GitLab.`, summary, ...published].join('\n'));
     return r;
   } catch (e) {
     const message = (e as Error).message;
