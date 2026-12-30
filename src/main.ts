@@ -409,7 +409,7 @@ async function runBatch(post: IncomingPost, mrs: MrRef[], reply: (t: string) => 
 
 /** Сводка по комплекту: вердикты, общий итог по самому строгому и порядок вливания. */
 function digest(group: BatchGroup, done: Map<number, ReviewResult>): string {
-  const rank = ['Approve', 'Approve with comments', 'Needs work'];
+  const rank = ['Approve', 'Needs work'];
   const results = group.items.flatMap((i) => (done.has(i.iid) ? [done.get(i.iid)!] : []));
   const overall = results.reduce((worst, r) => (rank.indexOf(r.verdict) > rank.indexOf(worst) ? r.verdict : worst), 'Approve' as string);
   const lines = [
@@ -501,23 +501,18 @@ async function handle(
     }
 
     // Тому, кто попросил, в личку ничего не уходит: вердикт — в треде под запросом, находки — в тредах GitLab.
-    // MR чистый или в нём остались только NIT — пинг ревьюеру в личку: кнопку ставит только человек,
-    // и при NIT он же решает, править их или нет. Без этого пинга MR с NIT висел бы незамеченным.
-    if (r.verdict !== 'Needs work') {
-      const nits = [...r.review.findings, ...r.recheck.filter((x) => x.open)].map((f) => {
-        const where = f.path ? ` — \`${f.path}${f.line != null ? `:${f.line}` : ''}\`` : '';
-        return `- ${f.short.trim().replace(/\s+/g, ' ').slice(0, 160)}${where}`;
-      });
+    // Открытых тредов в MR не осталось — пинг ревьюеру в личку: кнопку Approve ставит только человек.
+    if (r.verdict === 'Approve') {
       await mm.dm(
         config.reviewerUsername,
         readyMessage({
           name, iid, url, title: r.info?.title, author: r.info?.author, requester: post.username,
-          headSha: r.headSha, approve: approve(r.headSha), nits, repeatMin: Math.round(config.pingRepeatMs / 60_000),
+          headSha: r.headSha, approve: approve(r.headSha), repeatMin: Math.round(config.pingRepeatMs / 60_000),
         }),
       ).catch((e) => console.error(`${name}: пинг ревьюеру: ${e.message}`));
       watch = [...watch, {
         iid, project, url, title: r.info?.title ?? '', author, requester: post.username, headSha: r.headSha,
-        pingedAt: now, lastPingAt: now, pings: 1, ...(nits.length ? { nits: nits.length } : {}),
+        pingedAt: now, lastPingAt: now, pings: 1,
       }];
       await saveWatch(watch);
       await record({ type: 'ping', at: now, iid, n: 1 }).catch(() => {});

@@ -128,10 +128,15 @@ export interface OwnThread {
   path: string | null;
   line: number | null;
   body: string;
+  /** Тред закрыт (resolved) в GitLab — кем угодно. */
   resolved: boolean;
   /** Ответы в треде после находки: и автора MR, и свои прошлые «✅ / ❌». */
   replies: { author: string; body: string; own: boolean }[];
-  /** Последний свой ответ — «✅»: находка уже снята, перепроверять не нужно. */
+  /**
+   * Находка снята, перепроверять не нужно: тред закрыл этот же аккаунт (бот или сам ревьюер) либо
+   * последний свой ответ — «✅» и после него никто не возразил. Тред, закрытый кем-то другим без
+   * такого ответа, снятым не считается — его закрытие перепроверяется.
+   */
   closed: boolean;
   /** Находка без своего треда — строка в резюме; discussionId указывает на тред резюме. */
   inSummary?: boolean;
@@ -142,18 +147,33 @@ export interface PriorReview {
   /** Голова из заголовка последнего своего резюме. */
   prevHead: string | null;
   threads: OwnThread[];
+  /** Свои резюме прошлых ревью: тоже треды GitLab, их закрывает бот. */
+  summaries: { discussionId: string; resolved: boolean }[];
+  /** Авторы открытых тредов, которые не находки и не резюме бота: чужие и написанные ревьюером вручную. */
+  otherOpen: string[];
 }
 
 /** Разбирает треды MR: свои находки и голову прошлого резюме (REVIEW.md, п. 3 «Ре-ревью»). */
 export function parsePriorReview(me: string, discussions: any[]): PriorReview {
   const threads: OwnThread[] = [];
+  const summaries: PriorReview['summaries'] = [];
+  const otherOpen: string[] = [];
   let prevHead: string | null = null;
   let prevAt = '';
   let summary: any = null;
+  const byMe = (note: any): boolean => Boolean(note.resolved) && note.resolved_by?.username === me;
   for (const d of discussions) {
     const first = d.notes?.[0];
-    if (!first || first.system || first.author?.username !== me) continue;
+    if (!first || first.system) continue;
     const body = String(first.body ?? '');
+    const own = first.author?.username === me;
+    const isFinding = own && /^\*\*(BLOCKING|MAJOR|MINOR|NIT)\*\*/.test(body);
+    const isSummary = own && body.startsWith('**Вердикт:');
+    if (!isFinding && !isSummary) {
+      if (first.resolvable && !first.resolved) otherOpen.push(first.author?.username ?? '');
+      continue;
+    }
+    if (isSummary) summaries.push({ discussionId: d.id, resolved: Boolean(first.resolved) });
     const label = body.match(/^\*\*(BLOCKING|MAJOR|MINOR|NIT)\*\*/)?.[1] as OwnThread['label'] | undefined;
     if (label) {
       const replies = d.notes.slice(1).filter((n: any) => !n.system).map((n: any) => ({
@@ -161,7 +181,9 @@ export function parsePriorReview(me: string, discussions: any[]): PriorReview {
         body: String(n.body ?? '').slice(0, 1500),
         own: n.author?.username === me,
       }));
-      const lastOwn = [...replies].reverse().find((r) => r.own && /^(✅|❌)/.test(r.body));
+      const lastOwnAt = replies.findLastIndex((r: { own: boolean; body: string }) => r.own && /^(✅|❌)/.test(r.body));
+      const accepted = lastOwnAt >= 0 && replies[lastOwnAt].body.startsWith('✅') &&
+        !replies.slice(lastOwnAt + 1).some((r: { own: boolean }) => !r.own);
       threads.push({
         discussionId: d.id,
         label,
@@ -170,7 +192,7 @@ export function parsePriorReview(me: string, discussions: any[]): PriorReview {
         body: body.slice(0, 2000),
         resolved: Boolean(first.resolved),
         replies,
-        closed: Boolean(lastOwn?.body.startsWith('✅')),
+        closed: byMe(first) || accepted,
       });
       continue;
     }
@@ -210,12 +232,13 @@ export function parsePriorReview(me: string, discussions: any[]): PriorReview {
         body: `**${m[1]}**: ${m[3]}`,
         resolved: Boolean(first.resolved),
         replies,
-        closed: false,
+        // Резюме закрыл сам ревьюер — его находки без своих тредов сняты вместе с ним.
+        closed: byMe(first),
         inSummary: true,
       });
     }
   }
-  return { me, prevHead, threads };
+  return { me, prevHead, threads, summaries, otherOpen };
 }
 
 /** Прошлое ревью этого аккаунта в MR. Без токена — null. */
@@ -229,6 +252,11 @@ export async function fetchPriorReview(iid: number): Promise<PriorReview | null>
     if (chunk.length < 100) break;
   }
   return parsePriorReview(me.username, discussions);
+}
+
+/** Закрывает (resolved) или заново открывает тред. */
+export async function resolveThread(iid: number, discussionId: string, resolved: boolean): Promise<void> {
+  await api(`/merge_requests/${iid}/discussions/${discussionId}`, 'PUT', { resolved });
 }
 
 /** Ответ в существующий тред. */
@@ -272,7 +300,7 @@ export async function fetchPublishContext(iid: number): Promise<{
  */
 export async function createThread(
   iid: number, body: string, refs?: DiffRefs, line?: ThreadLine,
-): Promise<{ anchored: boolean }> {
+): Promise<{ anchored: boolean; id: string }> {
   const payload: any = { body };
   if (refs && line) {
     payload.position = {
@@ -288,7 +316,7 @@ export async function createThread(
   }
   const d = await api<any>(`/merge_requests/${iid}/discussions`, 'POST', payload);
   const note = d.notes?.[0];
-  return { anchored: note?.type === 'DiffNote' && Boolean(note.position) };
+  return { anchored: note?.type === 'DiffNote' && Boolean(note.position), id: String(d.id ?? '') };
 }
 
 /** Кнопка Request changes. REST-эндпоинта нет — только GraphQL. */
@@ -304,20 +332,6 @@ export async function requestChanges(iid: number): Promise<void> {
     ...(res.data?.mergeRequestRequestChanges?.errors ?? []),
   ];
   if (errors.length) throw new Error(errors.join('; '));
-}
-
-/** Кнопка Comment (состояние reviewed). Публикует все черновики — поэтому их быть не должно. */
-export async function markReviewed(iid: number): Promise<void> {
-  const drafts = await api<any[]>(`/merge_requests/${iid}/draft_notes`);
-  if (drafts.length) throw new Error(`в MR есть ${drafts.length} неотправленных черновиков, их публикация не запрашивалась`);
-  await request<unknown>(
-    `https://${config.gitlabHost}/api/v4/projects/${encodeURIComponent(config.gitlabProject)}/merge_requests/${iid}/draft_notes/bulk_publish`,
-    'POST',
-    { reviewer_state: 'reviewed' },
-  ).catch((e) => {
-    // Успешный ответ у этого вызова пустой — разбор JSON падает, это не ошибка.
-    if (!/JSON|Unexpected end/.test(String(e.message))) throw e;
-  });
 }
 
 /** Состояние ревьюера после кнопки: requested_changes / reviewed / approved / unreviewed. */

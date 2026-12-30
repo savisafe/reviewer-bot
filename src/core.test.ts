@@ -40,6 +40,7 @@ test('parsePriorReview: свои находки, закрытые треды и 
     { id: 'd5', notes: [note('me', 'просто комментарий')] },
   ]);
   assert.equal(prior.prevHead, sha);
+  assert.deepEqual(prior.summaries, [{ discussionId: 'd4', resolved: false }]);
   assert.deepEqual(prior.threads.map((t) => [t.discussionId, t.label, t.closed]), [['d1', 'MINOR', false], ['d2', 'NIT', true]]);
   assert.deepEqual(prior.threads[0].replies, [{ author: 'dev', body: 'поправил', own: false }]);
   assert.equal(prior.threads[0].line, 36);
@@ -64,7 +65,10 @@ test('buildRecheck: формулировки регламента, молчан�
   assert.deepEqual(r.map((x) => x.open), [false, true, true, false]);
   assert.equal(verdictWith([], r), 'Needs work');
   assert.equal(verdictWith([], [r[0], r[3]]), 'Approve');
-  assert.equal(verdictWith([{ label: 'NIT' }], [r[0]]), 'Approve with comments');
+  // NIT — тоже открытый тред: промежуточного вердикта нет.
+  assert.equal(verdictWith([{ label: 'NIT' }], [r[0]]), 'Needs work');
+  // Чужой открытый тред не даёт Approve даже без находок.
+  assert.equal(verdictWith([], [r[0], r[3]], 1), 'Needs work');
 });
 
 test('parseDecision: да / нет / исключения / номер MR', () => {
@@ -140,9 +144,10 @@ const finding = (over: object) => ({
   body: 'текст', short: 'суть', ...over,
 });
 
-test('verdictOf: таблица из REVIEW.md', () => {
+test('verdictOf: Approve только без открытых тредов', () => {
   assert.equal(verdictOf([]), 'Approve');
-  assert.equal(verdictOf([{ label: 'NIT' }]), 'Approve with comments');
+  assert.equal(verdictOf([{ label: 'NIT' }]), 'Needs work');
+  assert.equal(verdictOf([], 2), 'Needs work');
   assert.equal(verdictOf([{ label: 'NIT' }, { label: 'MINOR' }]), 'Needs work');
   assert.equal(verdictOf([{ label: 'BLOCKING' }]), 'Needs work');
 });
@@ -168,7 +173,13 @@ test('normalize: метка в теле, привязка, сортировка'
 test('renderSummary: вердикт первой строкой', () => {
   const review = normalize({ overall: 'Хорошо.', checked: ['типы'], findings: [finding({ label: 'NIT' })] }, indexDiff(DIFF));
   const s = renderSummary({ iid: 7, headSha: 'a'.repeat(40), review, draft: true, reviewer: 'lead' });
-  assert.match(s.split('\n')[0], /^\*\*Вердикт: Approve with comments\*\* — \(Draft\) ревью бота/);
+  assert.match(s.split('\n')[0], /^\*\*Вердикт: Needs work\*\* — \(Draft\) ревью бота/);
+  assert.doesNotMatch(s, /Открытые треды/);
+  const clean = { ...review, findings: [] };
+  const blocked = renderSummary({ iid: 7, headSha: 'a'.repeat(40), review: clean, draft: false, reviewer: 'lead', otherOpen: ['bob', 'bob', 'eve'] });
+  assert.match(blocked.split('\n')[0], /^\*\*Вердикт: Needs work\*\*/);
+  assert.match(blocked, /в MR открыто тредов: 3 \(@bob, @eve\)/);
+  assert.match(renderSummary({ iid: 7, headSha: 'a'.repeat(40), review: clean, draft: false, reviewer: 'lead' }).split('\n')[0], /^\*\*Вердикт: Approve\*\*/);
   assert.match(s, /## Код-ревью !7 — голова `a{40}`/);
 });
 
@@ -486,22 +497,15 @@ test('влитый MR: сообщение тому, кто просил ревь
 
 import { readyMessage } from './followup.ts';
 
-test('пинг ревьюеру: чистый MR и MR с одними NIT', () => {
-  const base = {
+test('пинг ревьюеру: MR без открытых тредов', () => {
+  const text = readyMessage({
     name: '!7', iid: 7, url: 'https://gitlab.example/mr/7', title: 'Фикс', author: 'bob', requester: 'alice',
     headSha: '0123456789abcdef', approve: 'glab mr approve 7 --sha 0123456789abcdef', repeatMin: 15,
-  };
-  const clean = readyMessage({ ...base, nits: [] });
-  assert.match(clean.split('\n')[0], /^:white_check_mark: \[!7\]\(.+\) «Фикс» \(автор @bob\) готов к Approve — замечаний нет\.$/);
-  assert.match(clean, /\nПоставить: `glab mr approve 7 --sha 0123456789abcdef`\n/);
-  assert.doesNotMatch(clean, /NIT/);
-
-  const nits = readyMessage({ ...base, nits: ['- опечатка — `a.ts:3`', '- лишний импорт'] }).split('\n');
-  assert.match(nits[0], /\*\*Approve with comments\*\*: серьёзных замечаний нет, открытых NIT: 2\.$/);
-  assert.deepEqual(nits.slice(1, 3), ['- опечатка — `a.ts:3`', '- лишний импорт']);
-  assert.equal(nits[3], 'Запросил @alice · голова `01234567`');
-  assert.match(nits[4], /^Если NIT можно не править — поставить: `glab mr approve 7/);
-  assert.match(nits.at(-1)!, /«стоп 7»\.$/);
+  }).split('\n');
+  assert.match(text[0], /^:white_check_mark: \[!7\]\(.+\) «Фикс» \(автор @bob\) готов к Approve — открытых тредов нет\.$/);
+  assert.equal(text[1], 'Запросил @alice · голова `01234567`');
+  assert.equal(text[2], 'Поставить: `glab mr approve 7 --sha 0123456789abcdef`');
+  assert.match(text.at(-1)!, /«стоп 7»\.$/);
 });
 
 import path from 'node:path';
@@ -566,4 +570,45 @@ test('правка сообщения: упоминание, добавленн�
   await feed('post_edited', { id: 'p6', message: '@bot !6', edit_at: 9000, delete_at: 9500 });
   await feed('post_edited', { id: 'p7', message: '@bot !7', edit_at: 9000, user_id: 'bot-id' });
   assert.equal(got.length, 3);
+});
+
+import { threadSync } from './publish.ts';
+
+test('треды GitLab: кто закрыл, что считать снятым и что бот закрывает или открывает заново', () => {
+  const note = (author: string, body: string, extra: object = {}) => ({ author: { username: author }, body, resolvable: true, ...extra });
+  const closedBy = (who: string) => ({ resolved: true, resolved_by: { username: who } });
+  const prior = parsePriorReview('me', [
+    // Бот ответил «✅», но тред в GitLab остался открытым — снят, нужно закрыть.
+    { id: 'legacy', notes: [note('me', '**MINOR**: раз'), note('me', '✅ Перепроверено')] },
+    // После «✅» автор возразил — снова на перепроверку.
+    { id: 'argued', notes: [note('me', '**MINOR**: два'), note('me', '✅ Перепроверено'), note('dev', 'а вот и нет')] },
+    // Автор закрыл сам, без ответа бота — закрытие перепроверяется.
+    { id: 'byAuthor', notes: [note('me', '**NIT**: три', closedBy('dev')), note('dev', 'сделал')] },
+    // Закрыл ревьюер (тот же аккаунт) — окончательно, даже после «❌».
+    { id: 'byMe', notes: [note('me', '**MAJOR**: четыре', closedBy('me')), note('me', '❌ Не закрыто')] },
+    { id: 'open', notes: [note('me', '**NIT**: пять')] },
+    { id: 'oldSummary', notes: [note('me', `**Вердикт: Needs work** — x\n\n## Код-ревью !7 — голова \`${'a'.repeat(40)}\``, { created_at: '2026-12-01' })] },
+    // Чужие и ручные треды ревьюера: открытые считаются, закрытые и неразрешаемые — нет.
+    { id: 'f1', notes: [note('eve', 'вопрос по архитектуре')] },
+    { id: 'f2', notes: [note('eve', 'уже решили', closedBy('eve'))] },
+    { id: 'f3', notes: [note('me', 'мой ручной комментарий')] },
+    { id: 'f4', notes: [note('bob', 'просто заметка', { resolvable: false })] },
+    { id: 'sys', notes: [{ system: true, author: { username: 'eve' }, body: 'changed title', resolvable: false }] },
+  ]);
+  assert.deepEqual(
+    prior.threads.map((t) => [t.discussionId, t.closed, t.resolved]),
+    [['legacy', true, false], ['argued', false, false], ['byAuthor', false, true], ['byMe', true, true], ['open', false, false]],
+  );
+  assert.deepEqual(prior.otherOpen, ['eve', 'me']);
+  assert.deepEqual(prior.summaries, [{ discussionId: 'oldSummary', resolved: false }]);
+
+  // Перепроверка: возражение принято не было, закрытое автором не исправлено, «open» исправлен.
+  const sync = threadSync(prior, [
+    { discussionId: 'argued', open: true },
+    { discussionId: 'byAuthor', open: true },
+    { discussionId: 'open', open: false },
+  ]);
+  assert.deepEqual([...sync].sort(), [['byAuthor', false], ['legacy', true], ['oldSummary', true], ['open', true]]);
+  // Без токена прошлого ревью нет — менять нечего.
+  assert.equal(threadSync(null, []).size, 0);
 });

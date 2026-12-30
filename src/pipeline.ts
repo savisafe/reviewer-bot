@@ -9,7 +9,7 @@ import { checkoutMr, mrDiff } from './repo.ts';
 import { relationOf } from './batch.ts';
 import { ReviewError, runReview, type Focus, type RelatedMr, type ReviewRun } from './review.ts';
 import {
-  applyReviewerCheck, buildRecheck, countLabels, isNoReviewer, mergeReviews, normalize, recheckReviewer, renderShadowReport, verdictWith,
+  applyReviewerCheck, buildRecheck, countLabels, isNoReviewer, mergeReviews, normalize, otherOpenNote, recheckReviewer, renderShadowReport, verdictWith,
   type ModelReview, type Recheck, type Verdict,
 } from './verdict.ts';
 
@@ -21,6 +21,8 @@ export interface ReviewResult {
   review: ModelReview;
   /** Ре-ревью: перепроверенные прошлые находки с готовыми ответами в треды. Пусто — обычное ревью. */
   recheck: Recheck[];
+  /** Авторы открытых тредов MR, которые в этом ревью не перепроверялись: чужие и свои неразобранные. */
+  otherOpen: string[];
   info: MrInfo | null;
   /** Резюме и тела тредов — то, что ушло бы в GitLab. */
   report: string;
@@ -288,19 +290,27 @@ export async function reviewMr(iid: number, siblings: Sibling[] = []): Promise<R
     }
     const recheck = buildRecheck(prior, review.threads ?? [], co.headSha);
     const stillOpen = recheck.filter((r) => r.open);
+    // Открытые треды, которых перепроверка не коснулась: чужие, а при повторном прогоне по той же
+    // голове — и свои прошлые находки. Пока они открыты, Approve не даётся.
+    const otherOpen = [
+      ...(priorReview?.otherOpen ?? []),
+      ...(sameHead ? priorReview!.threads.filter((t) => !t.closed).map(() => priorReview!.me) : []),
+    ];
 
     const archiveDir = path.join(config.dataDir, 'reviews', `${config.scope}${iid}-${co.headSha.slice(0, 8)}-${Date.now().toString(36)}`);
     const result: ReviewResult = {
       iid,
       headSha: co.headSha,
-      verdict: verdictWith(review.findings, recheck),
+      verdict: verdictWith(review.findings, recheck, otherOpen.length),
       counts: countLabels([...review.findings, ...stillOpen]) +
-        (recheck.length ? ` · перепроверено ${recheck.length}: закрыто ${recheck.length - stillOpen.length}, открыто ${stillOpen.length}` : ''),
+        (recheck.length ? ` · перепроверено ${recheck.length}: закрыто ${recheck.length - stillOpen.length}, открыто ${stillOpen.length}` : '') +
+        (otherOpen.length ? ` · других открытых тредов: ${otherOpenNote(otherOpen)}` : ''),
       review,
       recheck,
+      otherOpen,
       info,
       report: renderShadowReport({
-        iid, headSha: co.headSha, review, draft: Boolean(info?.draft), reviewer: config.reviewerUsername, recheck,
+        iid, headSha: co.headSha, review, draft: Boolean(info?.draft), reviewer: config.reviewerUsername, recheck, otherOpen,
       }),
       files: co.files.length,
       costUsd,

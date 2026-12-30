@@ -2,7 +2,7 @@ import type { DiffIndex } from './diff.ts';
 
 export const LABELS = ['BLOCKING', 'MAJOR', 'MINOR', 'NIT'] as const;
 export type Label = (typeof LABELS)[number];
-export type Verdict = 'Approve' | 'Approve with comments' | 'Needs work';
+export type Verdict = 'Approve' | 'Needs work';
 
 export interface Finding {
   label: Label;
@@ -207,10 +207,13 @@ export function recheckReviewer(
   return out;
 }
 
-/** Вердикт выводится из меток механически — таблица «Вердикт» из REVIEW.md. */
-export function verdictOf(findings: Pick<Finding, 'label'>[]): Verdict {
-  if (findings.some((f) => f.label !== 'NIT')) return 'Needs work';
-  return findings.length ? 'Approve with comments' : 'Approve';
+/**
+ * Вердикт выводится механически: Approve — только когда открытых тредов нет вовсе. Любая находка,
+ * включая NIT, — это открытый тред, поэтому промежуточного «Approve with comments» нет.
+ * otherOpen — открытые треды MR, которые не находки бота: чужие и написанные ревьюером вручную.
+ */
+export function verdictOf(findings: Pick<Finding, 'label'>[], otherOpen = 0): Verdict {
+  return findings.length || otherOpen > 0 ? 'Needs work' : 'Approve';
 }
 
 export function countLabels(findings: Pick<Finding, 'label'>[]): string {
@@ -231,15 +234,23 @@ export interface SummaryInput {
   reviewer: string;
   /** Ре-ревью: перепроверенные прошлые находки. */
   recheck?: Recheck[];
+  /** Авторы открытых тредов MR, которые не находки бота. */
+  otherOpen?: string[];
 }
 
-/** При ре-ревью вердикт считается по ВСЕМ открытым находкам: новые + незакрытые прошлые. */
-export const verdictWith = (findings: Pick<Finding, 'label'>[], recheck: Recheck[] = []): Verdict =>
-  verdictOf([...findings, ...recheck.filter((r) => r.open)]);
+/** При ре-ревью вердикт считается по ВСЕМ открытым тредам: новые находки, незакрытые прошлые и чужие. */
+export const verdictWith = (findings: Pick<Finding, 'label'>[], recheck: Recheck[] = [], otherOpen = 0): Verdict =>
+  verdictOf([...findings, ...recheck.filter((r) => r.open)], otherOpen);
+
+/** Строка об открытых тредах, которые не находки бота: «2 (@alice, @bob)». */
+export function otherOpenNote(authors: string[]): string {
+  const names = [...new Set(authors.filter(Boolean))].map((a) => `@${a}`);
+  return `${authors.length}${names.length ? ` (${names.join(', ')})` : ''}`;
+}
 
 /** Резюме по шаблону из REVIEW.md: вердикт — первой строкой. */
-export function renderSummary({ iid, headSha, review, draft, reviewer, recheck = [] }: SummaryInput): string {
-  const verdict = verdictWith(review.findings, recheck);
+export function renderSummary({ iid, headSha, review, draft, reviewer, recheck = [], otherOpen = [] }: SummaryInput): string {
+  const verdict = verdictWith(review.findings, recheck, otherOpen.length);
   const tail = [draft ? '(Draft)' : '', `ревью бота, финальное решение за @${reviewer || 'ревьюер'}`]
     .filter(Boolean).join(' ');
   const out = [
@@ -264,6 +275,13 @@ export function renderSummary({ iid, headSha, review, draft, reviewer, recheck =
       ? review.findings.map((f) => `- **${f.label}** (${where(f)}): ${f.short}`)
       : ['- нет']),
     '',
+    ...(otherOpen.length
+      ? [
+          '### Открытые треды',
+          `- Кроме находок этого ревью в MR открыто тредов: ${otherOpenNote(otherOpen)}. Approve — когда открытых тредов не останется.`,
+          '',
+        ]
+      : []),
     '### Проверено',
     ...(review.checked.length ? review.checked.map((c) => `- ${c}`) : ['- —']),
   ];

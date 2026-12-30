@@ -4,7 +4,7 @@ import path from 'node:path';
 import { config, withProject } from './config.ts';
 import { indexDiff, type DiffIndex } from './diff.ts';
 import {
-  createThread, fetchPriorReview, fetchPublishContext, markReviewed, replyToThread, requestChanges, reviewerState, type ThreadLine,
+  createThread, fetchPriorReview, fetchPublishContext, replyToThread, requestChanges, resolveThread, reviewerState, type PriorReview, type ThreadLine,
 } from './gitlab.ts';
 import { renderSummary, verdictWith, type Finding, type ModelReview, type Recheck } from './verdict.ts';
 
@@ -111,6 +111,29 @@ const located = (f: Finding): string =>
   f.path ? `\`${f.path}${f.line != null ? `:${f.line}` : ''}\`\n\n${f.body}` : f.body;
 
 /**
+ * Какие треды GitLab закрыть (true) или открыть заново (false), чтобы их состояние совпало с итогами
+ * ревью. Возвращает только те, чьё состояние нужно менять.
+ */
+export function threadSync(prior: PriorReview | null, recheck: Pick<Recheck, 'discussionId' | 'open'>[]): Map<string, boolean> {
+  const now = new Map<string, boolean>();
+  const want = new Map<string, boolean>();
+  for (const t of prior?.threads ?? []) {
+    now.set(t.discussionId, t.resolved);
+    // Находка уже снята ответом «✅», но тред в GitLab остался открытым.
+    if (t.closed && !t.inSummary) want.set(t.discussionId, true);
+  }
+  for (const s of prior?.summaries ?? []) {
+    now.set(s.discussionId, s.resolved);
+    // В резюме могут жить находки без своего треда: пока хоть одна открыта, резюме не закрывается.
+    if (!prior!.threads.some((t) => t.inSummary && t.discussionId === s.discussionId && !t.closed)) want.set(s.discussionId, true);
+  }
+  for (const id of new Set(recheck.map((r) => r.discussionId))) {
+    want.set(id, recheck.filter((r) => r.discussionId === id).every((r) => !r.open));
+  }
+  return new Map([...want].filter(([id, resolved]) => now.get(id) !== resolved));
+}
+
+/**
  * Публикует ревью: треды по порядку меток, потом резюме, потом кнопка.
  * Возвращает строки отчёта для Mattermost. Бросает ошибку только до первой записи в GitLab.
  */
@@ -147,10 +170,14 @@ async function publishOne(p: Pending, except: number[]): Promise<string[]> {
   if (done.summary) throw new Error('это ревью уже опубликовано по этой голове, повторно не публикую');
   const save = () => writeJson(publishedFile(), all);
 
+  // Треды MR как они есть сейчас: по ним видно, что закрыть, что открыть заново и что открыто помимо находок.
+  const prior = await fetchPriorReview(p.iid);
+  const otherOpen = prior?.otherOpen ?? [];
+
   const already: Finding[] = [];
   const duplicates = new Set<number>();
   if (supplement) {
-    const own = (await fetchPriorReview(p.iid))?.threads.filter((t) => !t.closed) ?? [];
+    const own = prior?.threads.filter((t) => !t.closed) ?? [];
     review.findings.forEach((f, i) => {
       if (own.some((t) => sameSpot(t, f))) duplicates.add(i + 1);
     });
@@ -186,6 +213,23 @@ async function publishOne(p: Pending, except: number[]): Promise<string[]> {
   if (recheck.length) {
     const open = recheck.filter((r) => r.open).length;
     report.push(`Ответил в ${recheck.length} прошлых тредов: закрыто ${recheck.length - open}, осталось открыто ${open}.`);
+  }
+
+  // Состояние тредов в GitLab приводится к итогам ревью: снятая находка закрывается, а закрытая
+  // кем-то без исправления — открывается заново. Прошлые резюме закрываются: их сменит новое.
+  const sync = threadSync(prior, recheck);
+  let closedNow = 0;
+  let reopened = 0;
+  for (const [id, resolved] of sync) {
+    try {
+      await resolveThread(p.iid, id, resolved);
+      resolved ? closedNow++ : reopened++;
+    } catch (e) {
+      report.push(`:warning: не удалось ${resolved ? 'закрыть' : 'открыть заново'} тред в GitLab: ${(e as Error).message}`);
+    }
+  }
+  if (closedNow || reopened) {
+    report.push(`Треды в GitLab: закрыто ${closedNow}` + (reopened ? `, открыто заново ${reopened}` : '') + '.');
   }
 
   const skipped = new Set([...except, ...duplicates]);
@@ -230,18 +274,23 @@ async function publishOne(p: Pending, except: number[]): Promise<string[]> {
 
   const summary = renderSummary({
     iid: p.iid, headSha: p.headSha, review: { ...review, findings: [...already, ...kept] },
-    draft: Boolean(saved.info?.draft), reviewer: config.reviewerUsername, recheck,
+    draft: Boolean(saved.info?.draft), reviewer: config.reviewerUsername, recheck, otherOpen,
   });
+  const verdict = verdictWith([...already, ...kept], recheck, otherOpen.length);
   try {
-    await createThread(p.iid, summary);
+    const created = await createThread(p.iid, summary);
     done.summary = true;
     await save();
+    // Резюме — тоже тред. При Approve открытых тредов быть не должно, поэтому оно сразу закрывается;
+    // при Needs work остаётся открытым, пока его не сменит резюме следующего ревью.
+    if (verdict === 'Approve' && created.id) {
+      await resolveThread(p.iid, created.id, true).catch((e) => report.push(`:warning: не удалось закрыть тред резюме: ${(e as Error).message}`));
+    }
   } catch (e) {
     report.push(`:x: треды опубликованы, резюме — нет: ${(e as Error).message}. Напиши «да» ещё раз.`);
     return report;
   }
 
-  const verdict = verdictWith([...already, ...kept], recheck);
   report.push(
     `Опубликовано в GitLab: ${inline} инлайн-тредов` + (plain ? `, ${plain} без привязки к строке` : '') +
       `, резюме с вердиктом **${verdict}**.` + (except.length ? ` Пропущены треды: ${except.join(', ')}.` : '') +
@@ -257,12 +306,11 @@ async function publishOne(p: Pending, except: number[]): Promise<string[]> {
     report.push(`Кнопку не ставлю: @${ctx.me} нет в ревьюерах MR, а добавлять себя регламент запрещает.`);
   } else {
     try {
-      if (verdict === 'Needs work') await requestChanges(p.iid);
-      else await markReviewed(p.iid);
+      await requestChanges(p.iid);
       const state = await reviewerState(p.iid, ctx.me);
       done.button = state;
       await save();
-      report.push(`Кнопка: ${verdict === 'Needs work' ? 'Request changes' : 'Comment'} (состояние @${ctx.me}: ${state}).`);
+      report.push(`Кнопка: Request changes (состояние @${ctx.me}: ${state}).`);
     } catch (e) {
       report.push(`:warning: кнопка не поставлена: ${(e as Error).message}`);
     }
